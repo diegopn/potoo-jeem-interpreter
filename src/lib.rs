@@ -4380,14 +4380,13 @@ fn write_character_array(
             "target is not an initialized character array",
         ));
     };
-    let characters = text.chars().collect::<Vec<_>>();
-    if characters.len() >= cells.len() {
+    if text.chars().count() >= cells.len() {
         return Err(runtime_error(span, "word does not fit in the target array"));
     }
     for cell in cells.iter() {
         *cell.borrow_mut() = Some(Value::Character('\0'));
     }
-    for (cell, character) in cells.iter().zip(characters) {
+    for (cell, character) in cells.iter().zip(text.chars()) {
         *cell.borrow_mut() = Some(Value::Character(character));
     }
     Ok(())
@@ -6594,15 +6593,14 @@ fn copy_array_value(value: Value, span: Span) -> Result<Value, RuntimeError> {
 }
 
 fn character_array_from_text(text: &str, span: Span) -> Result<(Value, ArraySpec), RuntimeError> {
-    let characters = text.chars().collect::<Vec<_>>();
-    if characters.len() >= 1_000_000 {
+    if text.chars().count() >= 1_000_000 {
         return Err(runtime_error(
             span,
             "text argument is too large for an array",
         ));
     }
-    let mut cells = characters
-        .into_iter()
+    let mut cells = text
+        .chars()
         .map(|character| Rc::new(RefCell::new(Some(Value::Character(character)))))
         .collect::<Vec<_>>();
     cells.push(Rc::new(RefCell::new(Some(Value::Character('\0')))));
@@ -6766,8 +6764,7 @@ fn read_character_array(
         return Err("text input requires a one-dimensional character array".to_owned());
     }
     let text = input.trim_end_matches(['\r', '\n']);
-    let characters = text.chars().collect::<Vec<_>>();
-    if characters.len() >= cells.len() {
+    if text.chars().count() >= cells.len() {
         return Err(
             "input text does not fit in the character array with its terminator".to_owned(),
         );
@@ -6775,10 +6772,43 @@ fn read_character_array(
     for cell in cells {
         *cell.borrow_mut() = Some(Value::Character('\0'));
     }
-    for (cell, character) in cells.iter().zip(characters) {
+    for (cell, character) in cells.iter().zip(text.chars()) {
         *cell.borrow_mut() = Some(Value::Character(character));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod memory_optimization_tests {
+    use super::{
+        Rc, RefCell, Span, Value, character_array_from_text, character_array_text,
+        read_character_array, write_character_array,
+    };
+
+    #[test]
+    fn character_array_text_conversion_preserves_unicode_and_terminators() {
+        let span = Span::default();
+        let (value, spec) = character_array_from_text("aç🙂", span).unwrap();
+        assert_eq!(character_array_text(&value, span).unwrap(), "aç🙂");
+        assert_eq!(spec.dimensions, vec![4]);
+
+        let target = Rc::new(RefCell::new(Some(value)));
+        write_character_array(&target, "é🙂", span).unwrap();
+        assert_eq!(
+            character_array_text(target.borrow().as_ref().unwrap(), span).unwrap(),
+            "é🙂"
+        );
+
+        let mut target_value = target.borrow_mut();
+        let Some(Value::Array(cells)) = target_value.as_mut() else {
+            panic!("text conversion should create a character array");
+        };
+        read_character_array(cells, &spec, "xç\n").unwrap();
+        assert_eq!(
+            character_array_text(target_value.as_ref().unwrap(), span).unwrap(),
+            "xç"
+        );
+    }
 }
 
 fn coerce_assignment(value: Value, expected: Type) -> Option<Value> {
