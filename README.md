@@ -19,6 +19,17 @@
   <img alt="CLI" src="https://img.shields.io/badge/CLI-6A4C93?style=for-the-badge">
 </p>
 
+Run Arabic classroom algorithms with an independent interpreter and host-controlled services.
+
+**Key features**
+
+- Declare typed values, arrays, and records using the documented Arabic syntax.
+- Use arithmetic, logical expressions, conditions, and several loop forms.
+- Write recursive algorithms and functions with typed scalar or array parameters.
+- Use the documented standard libraries and drawing commands through Host.
+- Provide file and graphics services in the embedding host; the CLI has no file or drawing service.
+
+
 This Rust package is part of the Potoo IDE ecosystem and is distributed independently from the desktop interface. Integration with the IDE has not been implemented or verified. It implements features recovered from the 2007 technical study and a 15-lesson course; it does not claim compatibility with a current Jeem release or recreate the original Al-Khwarizmi environment. See [REFERENCE-COVERAGE.md](REFERENCE-COVERAGE.md) for the feature matrix and unresolved source questions.
 
 ## Original language references
