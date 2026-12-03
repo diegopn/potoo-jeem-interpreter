@@ -19,6 +19,17 @@
   <img alt="CLI" src="https://img.shields.io/badge/CLI-6A4C93?style=for-the-badge">
 </p>
 
+Run Arabic classroom algorithms with an independent interpreter and host-controlled services.
+
+**Key features**
+
+- Declare typed values, arrays, and records using the documented Arabic syntax.
+- Use arithmetic, logical expressions, conditions, and several loop forms.
+- Write recursive algorithms and functions with typed scalar or array parameters.
+- Use the documented standard libraries and drawing commands through Host.
+- Provide file and graphics services in the embedding host; the CLI has no file or drawing service.
+
+
 This Rust package is part of the Potoo IDE ecosystem and is distributed independently from the desktop interface. Integration with the IDE has not been implemented or verified. It implements features recovered from the 2007 technical study and a 15-lesson course; it does not claim compatibility with a current Jeem release or recreate the original Al-Khwarizmi environment. See [REFERENCE-COVERAGE.md](REFERENCE-COVERAGE.md) for the feature matrix and unresolved source questions.
 
 ## Original language references
@@ -83,25 +94,6 @@ cargo fmt --all -- --check
 cargo check --locked
 cargo test --locked --all-targets
 ```
-
-## License
-
-This project is licensed under [GPL-3.0-or-later](LICENSE).
-
-## Support
-
-If this project is useful to you, you can support its continued development:
-
-<p align="left">
-  <a href="https://github.com/sponsors/diegopn"><img alt="Become a sponsor" src="https://img.shields.io/badge/Become_a_sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white"></a>
-</p>
-
-## Project policies
-
-- [Code of conduct](CODE_OF_CONDUCT.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security policy](SECURITY.md)
-- [GPL-3.0-or-later license](LICENSE)
 
 ## Standalone command-line runner
 
@@ -178,3 +170,29 @@ Cargo installs the command in its configured binary directory, usually `~/.cargo
 ## Use as a Rust library
 
 Call `parse(source)` for programs using the recovered standard libraries, or `parse_with_library_loader(source, loader)` when a caller supplies custom `.jeem` files. Then call `check(&program)` and run it with `Interpreter::new(host).run(&program)`. Implement `Host` to provide input and output, typed drawing commands, drawing bounds, and file operations. Drawing and file methods have default unavailable-service implementations. `Execution` returns assigned variables and the executed-step count.
+
+## License
+
+This project is licensed under [GPL-3.0-or-later](LICENSE).
+
+## Support
+
+If this interpreter is useful in your work, you can support its continued development:
+
+<p align="left">
+  <a href="https://github.com/sponsors/diegopn"><img alt="Become a sponsor" src="https://img.shields.io/badge/Become_a_sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white"></a>
+</p>
+
+## Project policies
+
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security Policy](SECURITY.md)
+
+## DOI and citation
+
+No Figshare DOI is assigned for this project. Use the repository's [main branch](https://github.com/diegopn/potoo-jeem-interpreter/tree/main) as the source.
+
+Suggested reference (ABNT NBR 6023:2018):
+
+> NASCIMENTO, Diego Pereira do. *Jeem Interpreter*. 2026. Programa de computador. Disponível em: https://github.com/diegopn/potoo-jeem-interpreter/tree/main. Acesso em: 3 dez. 2026.
