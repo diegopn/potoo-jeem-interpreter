@@ -246,6 +246,10 @@ fn strip_line_comments(source: &str) -> String {
 }
 
 fn substitute_identifiers(source: &str, substitutions: &HashMap<String, String>) -> String {
+    if substitutions.is_empty() {
+        return source.to_owned();
+    }
+
     let mut output = String::with_capacity(source.len());
     let mut token_start = None;
     let mut quoted = false;
@@ -272,6 +276,29 @@ fn substitute_identifiers(source: &str, substitutions: &HashMap<String, String>)
         output.push_str(substitutions.get(token).map_or(token, String::as_str));
     }
     output
+}
+
+#[cfg(test)]
+mod substitution_tests {
+    use super::*;
+
+    #[test]
+    fn empty_substitutions_preserve_the_source() {
+        let source = "اطبع \"اطبع\" ١٢";
+
+        assert_eq!(substitute_identifiers(source, &HashMap::new()), source);
+    }
+
+    #[test]
+    fn substitutions_only_replace_unquoted_identifiers() {
+        let mut substitutions = HashMap::new();
+        substitutions.insert("اطبع".to_owned(), "اكتب".to_owned());
+
+        assert_eq!(
+            substitute_identifiers("اطبع \"اطبع\" اطبع٢", &substitutions),
+            "اكتب \"اطبع\" اطبع٢"
+        );
+    }
 }
 
 fn valid_macro_name(source: &str) -> bool {
