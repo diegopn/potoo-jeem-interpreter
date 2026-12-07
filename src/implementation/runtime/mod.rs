@@ -209,15 +209,15 @@ impl<H: Host> Interpreter<H> {
         }
         let mut executed_steps = 0;
         let mut control = ControlFlow::Continue;
-        self.execute_block(
-            &program.statements,
-            &program.declarations,
-            &program.constants,
-            &program.routines,
-            &mut variables,
-            &mut executed_steps,
-            &mut control,
-        )?;
+        let context = statements::ExecutionContext {
+            declarations: &program.declarations,
+            constants: &program.constants,
+            routines: &program.routines,
+            variables: &mut variables,
+            executed_steps: &mut executed_steps,
+            control: &mut control,
+        };
+        self.execute_block(&program.statements, context)?;
         if matches!(control, ControlFlow::Return(_)) {
             return Err(runtime_error(Span::default(), "return outside a routine"));
         }

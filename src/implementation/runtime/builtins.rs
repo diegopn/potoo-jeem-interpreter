@@ -1,3 +1,4 @@
+use super::statements::ExecutionContext;
 use super::*;
 
 impl<H: Host> Interpreter<H> {
@@ -21,6 +22,45 @@ impl<H: Host> Interpreter<H> {
                 format!("`{name}` requires `أدرج \"{library}\"`"),
             ));
         }
+        let context = ExecutionContext {
+            declarations: caller_declarations,
+            constants: caller_constants,
+            routines,
+            variables,
+            executed_steps,
+            control: caller_control,
+        };
+        match name {
+            "حدس" | "حدع" => self.call_drawing_dimensions(name, arguments, call_span),
+            "أنسخ_كلمة" | "نسخ_كلمة" | "طول_الكلمة" | "أقارن_كلمتين" => {
+                self.call_word_builtins(name, arguments, call_span, context)
+            }
+            "أقرأ_لوحة_ألوان" => {
+                self.call_palette_builtin(name, arguments, call_span, context)
+            }
+            "أنتقي_اللون" => {
+                self.call_color_selection(name, arguments, call_span, context)
+            }
+            "أجعل_عقدي"
+            | "أجمع_عقدي"
+            | "أضرب_عقدي"
+            | "مرافق_عقدي"
+            | "أقرأ_عقدي"
+            | "طويلة_عقدي"
+            | "أرسم_عقدي"
+            | "أكتب_عقدي" => {
+                self.call_complex_builtins(name, arguments, call_span, context)
+            }
+            _ => self.call_standard_builtin(name, arguments, call_span, context),
+        }
+    }
+
+    fn call_drawing_dimensions(
+        &mut self,
+        name: &str,
+        arguments: &[Expr],
+        call_span: Span,
+    ) -> Result<Option<Value>, RuntimeError> {
         if name == "حدس" || name == "حدع" {
             if !arguments.is_empty() {
                 return Err(runtime_error(
@@ -38,27 +78,37 @@ impl<H: Host> Interpreter<H> {
                 height
             })));
         }
+        Ok(None)
+    }
+
+    fn call_word_builtins(
+        &mut self,
+        name: &str,
+        arguments: &[Expr],
+        call_span: Span,
+        context: ExecutionContext<'_>,
+    ) -> Result<Option<Value>, RuntimeError> {
         if matches!(name, "أنسخ_كلمة" | "نسخ_كلمة") {
             self.check_runtime_arity(name, arguments, 2, call_span)?;
             let source = self.eval(
                 &arguments[0],
-                caller_declarations,
-                variables,
-                caller_constants,
-                routines,
-                executed_steps,
-                caller_control,
+                context.declarations,
+                context.variables,
+                context.constants,
+                context.routines,
+                context.executed_steps,
+                context.control,
             )?;
             let text = character_array_text(&source, call_span)?;
             let target = self.argument_cell(
                 &arguments[1],
                 call_span,
-                caller_declarations,
-                caller_constants,
-                routines,
-                variables,
-                executed_steps,
-                caller_control,
+                context.declarations,
+                context.constants,
+                context.routines,
+                context.variables,
+                context.executed_steps,
+                context.control,
             )?;
             write_character_array(&target, &text, call_span)?;
             return Ok(None);
@@ -67,12 +117,12 @@ impl<H: Host> Interpreter<H> {
             self.check_runtime_arity(name, arguments, 1, call_span)?;
             let value = self.eval(
                 &arguments[0],
-                caller_declarations,
-                variables,
-                caller_constants,
-                routines,
-                executed_steps,
-                caller_control,
+                context.declarations,
+                context.variables,
+                context.constants,
+                context.routines,
+                context.executed_steps,
+                context.control,
             )?;
             let length = character_array_text(&value, call_span)?.chars().count();
             let length =
@@ -83,12 +133,12 @@ impl<H: Host> Interpreter<H> {
             self.check_runtime_arity(name, arguments, 2, call_span)?;
             let values = self.evaluate_arguments(
                 arguments,
-                caller_declarations,
-                caller_constants,
-                routines,
-                variables,
-                executed_steps,
-                caller_control,
+                context.declarations,
+                context.constants,
+                context.routines,
+                context.variables,
+                context.executed_steps,
+                context.control,
             )?;
             let left = character_array_text(&values[0], call_span)?;
             let right = character_array_text(&values[1], call_span)?;
@@ -99,6 +149,16 @@ impl<H: Host> Interpreter<H> {
             };
             return Ok(Some(Value::Integer(comparison)));
         }
+        Ok(None)
+    }
+
+    fn call_palette_builtin(
+        &mut self,
+        name: &str,
+        arguments: &[Expr],
+        call_span: Span,
+        context: ExecutionContext<'_>,
+    ) -> Result<Option<Value>, RuntimeError> {
         if name == "أقرأ_لوحة_ألوان" {
             self.check_runtime_arity(name, arguments, 2, call_span)?;
             let Expr::Variable(array_name, _) = &arguments[0] else {
@@ -109,12 +169,12 @@ impl<H: Host> Interpreter<H> {
             };
             let path_value = self.eval(
                 &arguments[1],
-                caller_declarations,
-                variables,
-                caller_constants,
-                routines,
-                executed_steps,
-                caller_control,
+                context.declarations,
+                context.variables,
+                context.constants,
+                context.routines,
+                context.executed_steps,
+                context.control,
             )?;
             let path = character_array_text(&path_value, call_span)?;
             let spec =
@@ -137,7 +197,8 @@ impl<H: Host> Interpreter<H> {
                     "palette array must contain `لون` values",
                 ));
             }
-            let cells = match variables
+            let cells = match context
+                .variables
                 .get(array_name)
                 .and_then(|cell| cell.borrow().clone())
             {
@@ -188,16 +249,26 @@ impl<H: Host> Interpreter<H> {
                 (Ok(value), Ok(())) => Ok(Some(value)),
             };
         }
+        Ok(None)
+    }
+
+    fn call_color_selection(
+        &mut self,
+        name: &str,
+        arguments: &[Expr],
+        call_span: Span,
+        context: ExecutionContext<'_>,
+    ) -> Result<Option<Value>, RuntimeError> {
         if name == "أنتقي_اللون" {
             self.check_runtime_arity(name, arguments, 1, call_span)?;
             let values = self.evaluate_arguments(
                 arguments,
-                caller_declarations,
-                caller_constants,
-                routines,
-                variables,
-                executed_steps,
-                caller_control,
+                context.declarations,
+                context.constants,
+                context.routines,
+                context.variables,
+                context.executed_steps,
+                context.control,
             )?;
             let Value::Integer(mut palette_index) = values[0] else {
                 return Err(runtime_error(call_span, "`أنتقي_اللون` needs an integer"));
@@ -225,16 +296,26 @@ impl<H: Host> Interpreter<H> {
                 })?;
             return Ok(None);
         }
+        Ok(None)
+    }
+
+    fn call_complex_builtins(
+        &mut self,
+        name: &str,
+        arguments: &[Expr],
+        call_span: Span,
+        context: ExecutionContext<'_>,
+    ) -> Result<Option<Value>, RuntimeError> {
         if name == "أجعل_عقدي" {
             self.check_runtime_arity(name, arguments, 3, call_span)?;
             let values = self.evaluate_arguments(
                 arguments,
-                caller_declarations,
-                caller_constants,
-                routines,
-                variables,
-                executed_steps,
-                caller_control,
+                context.declarations,
+                context.constants,
+                context.routines,
+                context.variables,
+                context.executed_steps,
+                context.control,
             )?;
             let record_type_id =
                 complex_record_type_id(&values[0], &self.active_records, call_span)?;
@@ -245,12 +326,12 @@ impl<H: Host> Interpreter<H> {
             let target = self.argument_cell(
                 &arguments[0],
                 call_span,
-                caller_declarations,
-                caller_constants,
-                routines,
-                variables,
-                executed_steps,
-                caller_control,
+                context.declarations,
+                context.constants,
+                context.routines,
+                context.variables,
+                context.executed_steps,
+                context.control,
             )?;
             write_record_real_fields(
                 &target,
@@ -265,12 +346,12 @@ impl<H: Host> Interpreter<H> {
             self.check_runtime_arity(name, arguments, arity, call_span)?;
             let values = self.evaluate_arguments(
                 arguments,
-                caller_declarations,
-                caller_constants,
-                routines,
-                variables,
-                executed_steps,
-                caller_control,
+                context.declarations,
+                context.constants,
+                context.routines,
+                context.variables,
+                context.executed_steps,
+                context.control,
             )?;
             let (_, left_real, left_imaginary) =
                 complex_components(&values[0], &self.active_records, call_span)?;
@@ -294,12 +375,12 @@ impl<H: Host> Interpreter<H> {
             let target = self.argument_cell(
                 &arguments[result_index],
                 call_span,
-                caller_declarations,
-                caller_constants,
-                routines,
-                variables,
-                executed_steps,
-                caller_control,
+                context.declarations,
+                context.constants,
+                context.routines,
+                context.variables,
+                context.executed_steps,
+                context.control,
             )?;
             write_record_real_fields(
                 &target,
@@ -314,12 +395,12 @@ impl<H: Host> Interpreter<H> {
             let target = self.argument_cell(
                 &arguments[0],
                 call_span,
-                caller_declarations,
-                caller_constants,
-                routines,
-                variables,
-                executed_steps,
-                caller_control,
+                context.declarations,
+                context.constants,
+                context.routines,
+                context.variables,
+                context.executed_steps,
+                context.control,
             )?;
             let value = target
                 .borrow()
@@ -351,12 +432,12 @@ impl<H: Host> Interpreter<H> {
         }
         let values = self.evaluate_arguments(
             arguments,
-            caller_declarations,
-            caller_constants,
-            routines,
-            variables,
-            executed_steps,
-            caller_control,
+            context.declarations,
+            context.constants,
+            context.routines,
+            context.variables,
+            context.executed_steps,
+            context.control,
         )?;
         if name == "طويلة_عقدي" {
             let (_, real, imaginary) =
@@ -406,6 +487,26 @@ impl<H: Host> Interpreter<H> {
                 .map_err(|message| runtime_error(call_span, format!("output failed: {message}")))?;
             return Ok(None);
         }
+        let value = evaluate_builtin(name, &values, call_span)?;
+        Ok(Some(value))
+    }
+
+    fn call_standard_builtin(
+        &mut self,
+        name: &str,
+        arguments: &[Expr],
+        call_span: Span,
+        context: ExecutionContext<'_>,
+    ) -> Result<Option<Value>, RuntimeError> {
+        let values = self.evaluate_arguments(
+            arguments,
+            context.declarations,
+            context.constants,
+            context.routines,
+            context.variables,
+            context.executed_steps,
+            context.control,
+        )?;
         let value = evaluate_builtin(name, &values, call_span)?;
         Ok(Some(value))
     }

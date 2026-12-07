@@ -1,3 +1,4 @@
+use super::statements::ExecutionContext;
 use super::*;
 
 impl<H: Host> Interpreter<H> {
@@ -401,15 +402,15 @@ impl<H: Host> Interpreter<H> {
         declarations.extend(routine.declarations.clone());
         self.call_depth += 1;
         let mut flow = ControlFlow::Continue;
-        let result = self.execute_block(
-            &routine.statements,
-            &declarations,
-            &constants,
+        let context = ExecutionContext {
+            declarations: &declarations,
+            constants: &constants,
             routines,
-            &mut frame,
-            executed_steps,
-            &mut flow,
-        );
+            variables: &mut frame,
+            executed_steps: &mut *executed_steps,
+            control: &mut flow,
+        };
+        let result = self.execute_block(&routine.statements, context);
         self.call_depth -= 1;
         self.active_arrays = previous_arrays;
         result?;
