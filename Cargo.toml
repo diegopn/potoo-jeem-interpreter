@@ -9,6 +9,9 @@ homepage = "https://diegopn.github.io/potoo-site/manual/jeem/"
 readme = "README.md"
 description = "A Rust interpreter for source-documented features of historical Arabic Jeem."
 
+[profile.release]
+strip = "symbols"
+
 [lib]
 name = "potoo_jeem_interpreter"
 path = "src/lib.rs"

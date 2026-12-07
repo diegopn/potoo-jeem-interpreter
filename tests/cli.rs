@@ -1,9 +1,12 @@
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
@@ -72,6 +75,72 @@ fn cli_reads_standard_input_and_matches_exact_stdout() {
         Some(b"42\n"),
     );
     assert_output(&output, b"42");
+}
+
+#[test]
+fn cli_flushes_output_before_waiting_for_input() {
+    let source = SourceFile::new(
+        "jeem",
+        "المتحول قيمة: صحيح\nأكتب \"prompt\"\nأقرأ قيمة\nأكتب قيمة\n",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_potoo-jeem"))
+        .arg(&source.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("CLI should start");
+    let mut stdin = child.stdin.take().expect("stdin should be piped");
+    let mut stdout = child.stdout.take().expect("stdout should be piped");
+    let (prompt_sender, prompt_receiver) = mpsc::channel();
+    let (rest_sender, rest_receiver) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut prompt = [0; 6];
+        let prompt_result = stdout.read_exact(&mut prompt).map(|_| prompt);
+        let _ = prompt_sender.send(prompt_result);
+        let mut rest = Vec::new();
+        let _ = rest_sender.send(stdout.read_to_end(&mut rest).map(|_| rest));
+    });
+
+    let prompt = match prompt_receiver.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(prompt)) => prompt,
+        result => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("CLI did not flush its prompt before input: {result:?}");
+        }
+    };
+    if &prompt != b"prompt" {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("CLI emitted an unexpected prompt: {prompt:?}");
+    }
+    stdin
+        .write_all(b"42\n")
+        .expect("test input should be writable");
+    drop(stdin);
+
+    let status = child.wait().expect("CLI should finish");
+    assert!(status.success(), "CLI failed with {status}");
+    let remaining = rest_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("CLI output should close")
+        .expect("CLI output should be readable");
+    assert_eq!(remaining, b"42");
+    reader.join().expect("output reader should finish");
+}
+
+#[test]
+fn cli_preserves_output_when_execution_fails_after_writing() {
+    let output = run_source(
+        "المتحول قيمة: صحيح\nالمتحول نتيجة: حقيقي\nأقرأ قيمة\nأكتب قيمة\nأجعل نتيجة = 10 ÷ قيمة\n",
+        &[],
+        Some(b"0\n"),
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"0");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("division by zero"));
 }
 
 #[test]

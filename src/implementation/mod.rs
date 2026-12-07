@@ -1,3 +1,19 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::rc::Rc;
+
+mod analysis;
+mod common;
+mod runtime;
+mod syntax;
+
+use common::*;
+
+pub use analysis::check;
+pub use runtime::{Circle, DrawingCommand, Execution, Host, Interpreter, Point, Rgb, RuntimeError};
+pub use syntax::{parse, parse_with_library_loader};
+
 type VariableCell = Rc<RefCell<Option<Value>>>;
 pub type FileHandle = u64;
 
