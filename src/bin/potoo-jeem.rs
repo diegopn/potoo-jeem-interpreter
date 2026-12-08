@@ -6,6 +6,7 @@ struct CliHost;
 
 impl Host for CliHost {
     fn input(&mut self) -> Result<String, String> {
+        io::stdout().flush().map_err(|error| error.to_string())?;
         let mut line = String::new();
         io::stdin()
             .read_line(&mut line)
@@ -14,8 +15,10 @@ impl Host for CliHost {
     }
 
     fn output(&mut self, text: &str) -> Result<(), String> {
-        print!("{text}");
-        io::stdout().flush().map_err(|error| error.to_string())
+        io::stdout()
+            .lock()
+            .write_all(text.as_bytes())
+            .map_err(|error| error.to_string())
     }
 
     fn draw_circle(&mut self, _circle: Circle) -> Result<(), String> {
@@ -75,8 +78,9 @@ fn run() -> Result<(), String> {
             .collect::<Vec<_>>()
             .join("\n")
     })?;
-    Interpreter::new(CliHost)
-        .run(&program)
-        .map_err(|error| error.to_string())?;
+    let execution = Interpreter::new(CliHost).run_owned(program);
+    let flush_result = io::stdout().flush().map_err(|error| error.to_string());
+    execution.map_err(|error| error.to_string())?;
+    flush_result?;
     Ok(())
 }

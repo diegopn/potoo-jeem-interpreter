@@ -169,7 +169,7 @@ Cargo installs the command in its configured binary directory, usually `~/.cargo
 
 ## Use as a Rust library
 
-Call `parse(source)` for programs using the recovered standard libraries, or `parse_with_library_loader(source, loader)` when a caller supplies custom `.jeem` files. Then call `check(&program)` and run it with `Interpreter::new(host).run(&program)`. Implement `Host` to provide input and output, typed drawing commands, drawing bounds, and file operations. Drawing and file methods have default unavailable-service implementations. `Execution` returns assigned variables and the executed-step count.
+Call `parse(source)` for programs using the recovered standard libraries, or `parse_with_library_loader(source, loader)` when a caller supplies custom `.jeem` files. Then call `check(&program)` and run it with `Interpreter::new(host).run(&program)`. For one-shot execution, use `run_owned(program)` to move its runtime metadata into the interpreter. Implement `Host` to provide input and output, typed drawing commands, drawing bounds, and file operations. Drawing and file methods have default unavailable-service implementations. `Execution` returns assigned variables and the executed-step count.
 
 ## License
 
