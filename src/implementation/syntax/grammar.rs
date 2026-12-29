@@ -17,41 +17,123 @@ pub(super) fn parse_assignment(line: &SourceLine, text: &str) -> Result<Stmt, Di
     })
 }
 
+// Consecutive brackets are the course syntax. Comma-separated indices remain supported.
+pub(super) fn split_array_groups<'a>(
+    line: &SourceLine,
+    mut source: &'a str,
+) -> Result<(Vec<&'a str>, &'a str), Diagnostic> {
+    let mut parts = Vec::new();
+    while source.starts_with('[') {
+        let close = matching_delimiter(source, 0, '[', ']')
+            .ok_or_else(|| diagnostic(source_span(line, source), "array index is not closed"))?;
+        parts.extend(split_output_parts(&source[1..close]));
+        source = source[close + 1..].trim_start();
+    }
+    Ok((parts, source))
+}
+
+pub(super) fn parse_array_indexes(
+    line: &SourceLine,
+    parts: &[&str],
+    depth: usize,
+) -> Result<Vec<Expr>, Diagnostic> {
+    parts
+        .iter()
+        .map(|part| parse_expr_at(line, part.trim(), depth + 1))
+        .collect()
+}
+
+pub(super) fn parse_field_index(
+    line: &SourceLine,
+    source: &str,
+    depth: usize,
+) -> Result<Option<(String, Option<Vec<Expr>>, Vec<String>, Vec<Expr>)>, Diagnostic> {
+    let Some(open) = source.find('[') else {
+        return Ok(None);
+    };
+    let prefix = source[..open].trim();
+    if let Some((name, fields)) = parse_field_path(prefix) {
+        let (parts, suffix) = split_array_groups(line, &source[open..])?;
+        if !suffix.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some((
+            name,
+            None,
+            fields,
+            parse_array_indexes(line, &parts, depth)?,
+        )));
+    }
+    if !valid_name(prefix) {
+        return Ok(None);
+    }
+    let (record_parts, suffix) = split_array_groups(line, &source[open..])?;
+    let Some(field_source) = suffix.strip_prefix('.') else {
+        return Ok(None);
+    };
+    let Some(field_open) = field_source.find('[') else {
+        return Ok(None);
+    };
+    let Some(fields) = parse_field_suffix(&field_source[..field_open]) else {
+        return Ok(None);
+    };
+    let (parts, suffix) = split_array_groups(line, &field_source[field_open..])?;
+    if !suffix.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((
+        prefix.to_owned(),
+        Some(parse_array_indexes(line, &record_parts, depth)?),
+        fields,
+        parse_array_indexes(line, &parts, depth)?,
+    )))
+}
+
 pub(super) fn parse_lvalue(line: &SourceLine, source: &str) -> Result<LValue, Diagnostic> {
     let source = source.trim();
+    if let Some((name, record_indexes, fields, indexes)) = parse_field_index(line, source, 0)? {
+        return Ok(LValue::FieldIndex {
+            name,
+            record_indexes,
+            fields,
+            indexes,
+            span: source_span(line, source),
+        });
+    }
     if let Some(open) = source.find('[') {
-        let Some(close) = matching_delimiter(source, open, '[', ']') else {
-            return Err(diagnostic(span(line, 1), "array index is not closed"));
-        };
         let name = source[..open].trim();
-        let suffix = source[close + 1..].trim();
+        let (parts, suffix) = split_array_groups(line, &source[open..])?;
         if !valid_name(name) {
-            return Err(diagnostic(span(line, 1), "invalid array element reference"));
+            return Err(diagnostic(
+                source_span(line, source),
+                "invalid array element reference",
+            ));
         }
-        let indexes = split_output_parts(&source[open + 1..close])
-            .into_iter()
-            .map(|index| parse_expr(line, index.trim()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let indexes = parse_array_indexes(line, &parts, 0)?;
         if indexes.is_empty() {
-            return Err(diagnostic(span(line, 1), "array reference needs an index"));
+            return Err(diagnostic(
+                source_span(line, source),
+                "array reference needs an index",
+            ));
         }
         if !suffix.is_empty() {
-            let field_source = suffix
-                .strip_prefix('.')
-                .ok_or_else(|| diagnostic(span(line, 1), "invalid indexed field reference"))?;
-            let fields = parse_field_suffix(field_source)
-                .ok_or_else(|| diagnostic(span(line, 1), "invalid indexed field path"))?;
+            let field_source = suffix.strip_prefix('.').ok_or_else(|| {
+                diagnostic(source_span(line, source), "invalid indexed field reference")
+            })?;
+            let fields = parse_field_suffix(field_source).ok_or_else(|| {
+                diagnostic(source_span(line, source), "invalid indexed field path")
+            })?;
             return Ok(LValue::IndexedField {
                 name: name.to_owned(),
                 indexes,
                 fields,
-                span: span(line, 1),
+                span: source_span(line, source),
             });
         }
         return Ok(LValue::Index {
             name: name.to_owned(),
             indexes,
-            span: span(line, 1),
+            span: source_span(line, source),
         });
     }
     if let Some((name, fields)) = parse_field_path(source)
@@ -60,18 +142,18 @@ pub(super) fn parse_lvalue(line: &SourceLine, source: &str) -> Result<LValue, Di
         return Ok(LValue::Field {
             name,
             fields,
-            span: span(line, 1),
+            span: source_span(line, source),
         });
     }
     if !valid_name(source) {
         return Err(diagnostic(
-            span(line, 1),
+            source_span(line, source),
             "expected an Arabic variable name",
         ));
     }
     Ok(LValue::Variable {
         name: source.to_owned(),
-        span: span(line, 1),
+        span: source_span(line, source),
     })
 }
 
@@ -81,26 +163,32 @@ pub(super) fn parse_for_header(
 ) -> Result<(String, Expr, Expr, Option<Expr>), Diagnostic> {
     let Some((initialization, range)) = source.split_once("إلى") else {
         return Err(diagnostic(
-            span(line, 1),
+            source_span(line, source),
             "expected `إلى` in a range-loop header",
         ));
     };
     let Some((name, start)) = initialization.split_once('=') else {
         return Err(diagnostic(
-            span(line, 1),
+            source_span(line, source),
             "expected `<variable> = <start>` after `أكرر من`",
         ));
     };
     let name = name.trim();
     if !valid_name(name) {
-        return Err(diagnostic(span(line, 1), "invalid range-loop variable"));
+        return Err(diagnostic(
+            source_span(line, source),
+            "invalid range-loop variable",
+        ));
     }
     let (end, step) = match range.split_once("بخطوة") {
         Some((end, step)) => (end.trim(), Some(parse_expr(line, step.trim())?)),
         None => (range.trim(), None),
     };
     if end.is_empty() {
-        return Err(diagnostic(span(line, 1), "expected an inclusive range end"));
+        return Err(diagnostic(
+            source_span(line, source),
+            "expected an inclusive range end",
+        ));
     }
     Ok((
         name.to_owned(),
@@ -131,15 +219,20 @@ pub(super) fn parse_routine_header(
     };
     let name = source[..open].trim();
     if !valid_routine_name(name) {
-        return Err(diagnostic(span(line, 1), "invalid routine name"));
+        return Err(diagnostic(source_span(line, name), "invalid routine name"));
     }
     let suffix = source[close + 1..].trim();
     let return_type = if is_function {
-        let (_, ty) = suffix
-            .split_once("-->")
-            .or_else(|| suffix.split_once("->"))
-            .or_else(|| suffix.split_once('→'))
-            .ok_or_else(|| diagnostic(span(line, 1), "function header needs `-> <type>`"))?;
+        let ty = suffix
+            .strip_prefix("-->")
+            .or_else(|| suffix.strip_prefix("->"))
+            .or_else(|| suffix.strip_prefix('→'))
+            .ok_or_else(|| {
+                diagnostic(
+                    source_span(line, suffix),
+                    "function header needs `-> <type>`",
+                )
+            })?;
         let ty = parse_type(line, ty.trim(), record_names, type_aliases)?;
         if !matches!(
             ty,
@@ -151,7 +244,7 @@ pub(super) fn parse_routine_header(
                 | Type::Record(_)
         ) {
             return Err(diagnostic(
-                span(line, 1),
+                source_span(line, suffix),
                 "function return type must be scalar",
             ));
         }
@@ -159,7 +252,7 @@ pub(super) fn parse_routine_header(
     } else {
         if !suffix.is_empty() {
             return Err(diagnostic(
-                span(line, 1),
+                source_span(line, suffix),
                 "algorithm header cannot have a return type",
             ));
         }
@@ -170,6 +263,13 @@ pub(super) fn parse_routine_header(
     let normalized = source[open + 1..close]
         .replace(" – ", ";")
         .replace(" - ", ";");
+    if !normalized.trim().is_empty()
+        && normalized
+            .split([';', '،', ','])
+            .any(|part| part.trim().is_empty())
+    {
+        return Err(diagnostic(span(line, 1), "empty routine parameter"));
+    }
     for group in normalized.split(';') {
         for part in group.split(['،', ',']).map(str::trim) {
             if part.is_empty() {
@@ -222,14 +322,14 @@ pub(super) fn parse_parameter_type(
     if let Some(rest) = source.strip_prefix("صفيفة") {
         let element_type = rest.trim().strip_prefix("من ").ok_or_else(|| {
             diagnostic(
-                span(line, 1),
+                source_span(line, source),
                 "array parameter type needs `صفيفة من <element type>`",
             )
         })?;
         let element_type = parse_type(line, element_type.trim(), record_names, type_aliases)?;
         return array_type(element_type).ok_or_else(|| {
             diagnostic(
-                span(line, 1),
+                source_span(line, source),
                 "array parameters need a supported scalar element type",
             )
         });
@@ -258,7 +358,7 @@ pub(super) fn parse_type(
         "مؤشر" => Ok(Type::Pointer),
         "ملف" => Ok(Type::File),
         other => Err(diagnostic(
-            span(line, 1),
+            source_span(line, name),
             format!("type `{other}` has no executable definition in this profile"),
         )),
     }
@@ -270,6 +370,7 @@ pub(super) fn parse_declaration_type(
     record_names: &HashMap<String, u16>,
     type_aliases: &HashMap<String, TypeAlias>,
     constants: &HashMap<String, Value>,
+    libraries: &HashSet<String>,
 ) -> Result<(Type, Option<ArraySpec>), Diagnostic> {
     if let Some(alias) = type_aliases.get(source) {
         return Ok((alias.ty, alias.array_spec.clone()));
@@ -278,47 +379,78 @@ pub(super) fn parse_declaration_type(
         let rest = rest.trim_start();
         if !rest.starts_with('[') {
             return Err(diagnostic(
-                span(line, 1),
+                source_span(line, source),
                 "array declaration needs a size in square brackets",
             ));
         }
-        let Some(close) = matching_delimiter(rest, 0, '[', ']') else {
-            return Err(diagnostic(span(line, 1), "array size list is not closed"));
-        };
-        let dimensions = split_output_parts(&rest[1..close])
+        let (sizes, rest) = split_array_groups(line, rest)?;
+        let mut dimensions = sizes
             .into_iter()
             .map(|size| {
                 let expression = parse_expr(line, size.trim())?;
+                if let Some(library) = missing_constant_library(&expression, libraries) {
+                    return Err(diagnostic(
+                        source_span(line, size.trim()),
+                        format!("constant expression requires library `{library}`"),
+                    ));
+                }
                 let dimension = eval_constant_expression(&expression, constants)
-                    .map_err(|message| diagnostic(span(line, 1), message))?;
+                    .map_err(|message| diagnostic(source_span(line, size.trim()), message))?;
                 match dimension {
-                    Value::Integer(size) => usize::try_from(size)
+                    Value::Integer(value) => usize::try_from(value)
                         .ok()
                         .filter(|size| *size > 0)
                         .ok_or_else(|| {
-                            diagnostic(span(line, 1), "array sizes must be positive integers")
+                            diagnostic(
+                                source_span(line, size.trim()),
+                                "array sizes must be positive integers",
+                            )
                         }),
                     _ => Err(diagnostic(
-                        span(line, 1),
+                        source_span(line, size.trim()),
                         "array sizes must be integer constant expressions",
                     )),
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let element_source = rest[close + 1..]
-            .trim()
-            .strip_prefix("من ")
-            .ok_or_else(|| diagnostic(span(line, 1), "array type needs `من <element type>`"))?;
-        let element_type = parse_type(line, element_source.trim(), record_names, type_aliases)?;
+        let element_source = rest.strip_prefix("من ").ok_or_else(|| {
+            diagnostic(
+                source_span(line, source),
+                "array type needs `من <element type>`",
+            )
+        })?;
+        let element_source = element_source.trim();
+        let element_type = if element_source.starts_with("صفيفة")
+            || type_aliases
+                .get(element_source)
+                .is_some_and(|alias| alias.array_spec.is_some())
+        {
+            let (_, spec) = parse_declaration_type(
+                line,
+                element_source,
+                record_names,
+                type_aliases,
+                constants,
+                libraries,
+            )?;
+            let spec = spec.expect("array type has a specification");
+            dimensions.extend(spec.dimensions);
+            spec.element_type
+        } else {
+            parse_type(line, element_source, record_names, type_aliases)?
+        };
         let ty = array_type(element_type).ok_or_else(|| {
-            diagnostic(span(line, 1), "arrays of this element type are not defined")
+            diagnostic(
+                source_span(line, source),
+                "arrays of this element type are not defined",
+            )
         })?;
         let size = dimensions
             .iter()
             .try_fold(1usize, |product, dimension| product.checked_mul(*dimension));
         if size.is_none_or(|size| size > 1_000_000) {
             return Err(diagnostic(
-                span(line, 1),
+                source_span(line, source),
                 "array allocation size is too large",
             ));
         }
@@ -345,7 +477,7 @@ pub(super) fn parse_declaration_type(
                 .map(|type_id| (Type::Record(type_id), None))
                 .ok_or_else(|| {
                     diagnostic(
-                        span(line, 1),
+                        source_span(line, source),
                         format!("type `{other}` has no source-backed declaration form"),
                     )
                 });
@@ -357,6 +489,7 @@ pub(super) fn parse_declaration_type(
 pub(super) fn parse_call(
     line: &SourceLine,
     source: &str,
+    depth: usize,
 ) -> Result<Option<(String, Vec<Expr>)>, Diagnostic> {
     let source = source.trim();
     let Some(open) = source.find('(') else {
@@ -364,7 +497,7 @@ pub(super) fn parse_call(
     };
     let Some(close) = matching_paren(source, open) else {
         return Err(diagnostic(
-            span(line, 1),
+            source_span(line, source),
             "call argument list is not closed",
         ));
     };
@@ -375,12 +508,16 @@ pub(super) fn parse_call(
     if !valid_routine_name(name) && !is_builtin_name(name) {
         return Ok(None);
     }
-    let arguments = split_output_parts(&source[open + 1..close])
-        .into_iter()
-        .map(str::trim)
-        .filter(|argument| !argument.is_empty())
-        .map(|argument| parse_expr(line, argument))
-        .collect::<Result<Vec<_>, _>>()?;
+    let argument_source = source[open + 1..close].trim();
+    let arguments = if argument_source.is_empty() {
+        Vec::new()
+    } else {
+        split_output_parts(argument_source)
+            .into_iter()
+            .map(str::trim)
+            .map(|argument| parse_expr_at(line, argument, depth + 1))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     Ok(Some((name.to_owned(), arguments)))
 }
 
@@ -516,7 +653,34 @@ pub(super) fn is_arabic_digit(character: char) -> bool {
     matches!(character as u32, 0x0660..=0x0669 | 0x06F0..=0x06F9)
 }
 
+pub(super) fn source_span(line: &SourceLine, source: &str) -> Span {
+    let start = source.as_ptr() as usize;
+    let base = line.text.as_ptr() as usize;
+    let offset = start
+        .checked_sub(base)
+        .filter(|offset| *offset <= line.text.len() && source.len() <= line.text.len() - *offset)
+        .or_else(|| line.text.find(source));
+    let column = offset
+        .and_then(|offset| line.text.get(..offset))
+        .map_or(1, |prefix| prefix.chars().count() + 1);
+    span(line, column)
+}
+
 pub(super) fn span(line: &SourceLine, column: usize) -> Span {
+    let column = if column == 1 {
+        line.text
+            .chars()
+            .take_while(|character| character.is_whitespace())
+            .count()
+            + 1
+    } else {
+        column
+    };
+    let column = line
+        .columns
+        .and_then(|columns| columns.get(column - 1))
+        .copied()
+        .unwrap_or(column);
     Span {
         line: line.number,
         column,

@@ -29,6 +29,30 @@ impl<H: Host> Interpreter<H> {
         statements: &[Stmt],
         mut context: ExecutionContext<'_>,
     ) -> Result<(), RuntimeError> {
+        if self.execution_depth >= MAX_EXECUTION_DEPTH {
+            return match statements.first() {
+                Some(statement) => Err(runtime_error(
+                    *statement_span(statement),
+                    "execution nesting limit exceeded",
+                )),
+                None => Ok(()),
+            };
+        }
+        self.execution_depth += 1;
+        let result = self.execute_block_inner(statements, context.reborrow());
+        self.execution_depth -= 1;
+        if matches!(context.control, ControlFlow::Halt) {
+            Ok(())
+        } else {
+            result
+        }
+    }
+
+    fn execute_block_inner(
+        &mut self,
+        statements: &[Stmt],
+        mut context: ExecutionContext<'_>,
+    ) -> Result<(), RuntimeError> {
         for statement in statements {
             if !matches!(context.control, ControlFlow::Continue) {
                 break;
@@ -147,6 +171,7 @@ impl<H: Host> Interpreter<H> {
                     self.host
                         .draw_command(command)
                         .map_err(|message| RuntimeError {
+                            source: None,
                             span: *span,
                             message: format!("drawing failed: {message}"),
                         })?;
@@ -193,11 +218,18 @@ impl<H: Host> Interpreter<H> {
             context.control,
         )?;
         let ty = runtime_lvalue_type(target, context.declarations, &self.active_records)?;
+        if ty == Type::File {
+            return Err(runtime_error(span, "file assignment is not supported"));
+        }
         if array_element_type(ty).is_some() {
             return Err(runtime_error(span, "whole-array assignment is not defined"));
         }
-        let value = coerce_assignment(value, ty)
-            .ok_or_else(|| runtime_error(span, "assigned value has an incompatible type"))?;
+        let value = coerce_assignment(value, ty).ok_or_else(|| {
+            runtime_error(
+                span,
+                "assigned value has an incompatible type or is outside the declared range",
+            )
+        })?;
         let cell = self.lvalue_cell(
             target,
             context.declarations,
@@ -211,45 +243,88 @@ impl<H: Host> Interpreter<H> {
         Ok(())
     }
 
+    fn read_target(
+        &mut self,
+        target: &LValue,
+        span: Span,
+        handle: Option<FileHandle>,
+        context: ExecutionContext<'_>,
+    ) -> Result<(), RuntimeError> {
+        let ty = runtime_lvalue_type(target, context.declarations, &self.active_records)?;
+        let spec = if ty == Type::CharacterArray {
+            let (name, fields) = match target {
+                LValue::Variable { name, .. } => (name.as_str(), &[][..]),
+                LValue::Field { name, fields, .. } | LValue::IndexedField { name, fields, .. } => {
+                    (name.as_str(), fields.as_slice())
+                }
+                LValue::Index { .. } | LValue::FieldIndex { .. } => {
+                    return Err(runtime_error(span, "invalid text target"));
+                }
+            };
+            let spec = array_spec_for_path(
+                name,
+                fields,
+                context.declarations,
+                &self.active_arrays,
+                &self.active_records,
+            )
+            .ok_or_else(|| runtime_error(span, "character array shape is unavailable"))?;
+            if spec.element_type != Type::Character || spec.dimensions.len() != 1 {
+                return Err(runtime_error(
+                    span,
+                    "text input requires a one-dimensional character array",
+                ));
+            }
+            Some(spec.clone())
+        } else {
+            if !matches!(
+                ty,
+                Type::Integer | Type::SmallInteger | Type::Real | Type::Character
+            ) {
+                return Err(runtime_error(
+                    span,
+                    "input requires a numeric or character target",
+                ));
+            }
+            None
+        };
+        let cell = self.lvalue_cell(
+            target,
+            context.declarations,
+            context.variables,
+            context.constants,
+            context.routines,
+            context.executed_steps,
+            context.control,
+        )?;
+        let input = match handle {
+            Some(handle) => self.host.read_file_value(handle),
+            None => self.host.input(),
+        }
+        .map_err(|message| runtime_error(span, format!("input failed: {message}")))?;
+        if let Some(spec) = spec {
+            let mut value = cell.borrow_mut();
+            let Some(Value::Array(cells)) = value.as_mut() else {
+                return Err(runtime_error(span, "array storage is invalid"));
+            };
+            read_character_array(cells, &spec, &input)
+                .map_err(|message| runtime_error(span, message))?;
+        } else {
+            let value =
+                parse_input_value(ty, &input).map_err(|message| runtime_error(span, message))?;
+            *cell.borrow_mut() = Some(value);
+        }
+        Ok(())
+    }
+
     fn execute_read(
         &mut self,
         targets: &[LValue],
         span: Span,
-        context: ExecutionContext<'_>,
+        mut context: ExecutionContext<'_>,
     ) -> Result<(), RuntimeError> {
         for target in targets {
-            let input = self.host.input().map_err(|message| RuntimeError {
-                span,
-                message: format!("input failed: {message}"),
-            })?;
-            if let LValue::Variable { name, .. } = target
-                && let Some(spec) = self.active_arrays.get(name)
-            {
-                let Value::Array(cells) = context
-                    .variables
-                    .get(name)
-                    .and_then(|cell| cell.borrow().clone())
-                    .ok_or_else(|| runtime_error(span, "array is unavailable"))?
-                else {
-                    return Err(runtime_error(span, "array storage is invalid"));
-                };
-                read_character_array(&cells, spec, &input)
-                    .map_err(|message| runtime_error(span, message))?;
-                continue;
-            }
-            let ty = runtime_lvalue_type(target, context.declarations, &self.active_records)?;
-            let value =
-                parse_input_value(ty, &input).map_err(|message| runtime_error(span, message))?;
-            let cell = self.lvalue_cell(
-                target,
-                context.declarations,
-                context.variables,
-                context.constants,
-                context.routines,
-                context.executed_steps,
-                context.control,
-            )?;
-            *cell.borrow_mut() = Some(value);
+            self.read_target(target, span, None, context.reborrow())?;
         }
         Ok(())
     }
@@ -280,6 +355,7 @@ impl<H: Host> Interpreter<H> {
             self.host
                 .output(text.as_ref())
                 .map_err(|message| RuntimeError {
+                    source: None,
                     span,
                     message: format!("output failed: {message}"),
                 })?;
@@ -442,16 +518,21 @@ impl<H: Host> Interpreter<H> {
                 .get(name)
                 .map(|(ty, _)| *ty)
                 .ok_or_else(|| runtime_error(span, format!("undeclared loop variable {name}")))?;
-            let value = coerce_assignment(Value::Integer(current), ty)
-                .ok_or_else(|| runtime_error(span, "invalid loop variable type"))?;
+            let value = coerce_assignment(Value::Integer(current), ty).ok_or_else(|| {
+                runtime_error(
+                    span,
+                    "loop value is incompatible with or outside the declared range",
+                )
+            })?;
             set_variable(context.variables, name, value);
             self.execute_block(body, context.reborrow())?;
             if current == end {
                 break;
             }
-            current = current
-                .checked_add(step)
-                .ok_or_else(|| runtime_error(span, "range value overflow"))?;
+            let Some(next) = current.checked_add(step) else {
+                break;
+            };
+            current = next;
         }
         Ok(())
     }
@@ -482,13 +563,12 @@ impl<H: Host> Interpreter<H> {
             Value::Text(path) => path,
             _ => return Err(runtime_error(span, "file path must be text")),
         };
-        if matches!(
-            context
-                .variables
-                .get(name)
-                .and_then(|cell| cell.borrow().clone()),
-            Some(Value::File(Some(_)))
-        ) {
+        let cell = context
+            .variables
+            .entry(name.to_owned())
+            .or_insert_with(|| Rc::new(RefCell::new(None)))
+            .clone();
+        if matches!(*cell.borrow(), Some(Value::File(Some(_)))) {
             return Err(runtime_error(
                 span,
                 format!("file `{name}` is already open"),
@@ -498,10 +578,12 @@ impl<H: Host> Interpreter<H> {
             .host
             .open_file(&path, mode)
             .map_err(|message| RuntimeError {
+                source: None,
                 span,
                 message: format!("opening file failed: {message}"),
             })?;
-        set_variable(context.variables, name, Value::File(Some(handle)));
+        *cell.borrow_mut() = Some(Value::File(Some(handle)));
+        self.open_files.push((handle, cell, span));
         Ok(())
     }
 
@@ -510,47 +592,11 @@ impl<H: Host> Interpreter<H> {
         name: &str,
         targets: &[LValue],
         span: Span,
-        context: ExecutionContext<'_>,
+        mut context: ExecutionContext<'_>,
     ) -> Result<(), RuntimeError> {
         let handle = open_file_handle(name, context.variables, span)?;
         for target in targets {
-            let ty = runtime_lvalue_type(target, context.declarations, &self.active_records)?;
-            let input = self
-                .host
-                .read_file_value(handle)
-                .map_err(|message| RuntimeError {
-                    span,
-                    message: format!("reading file failed: {message}"),
-                })?;
-            if let LValue::Variable {
-                name: target_name, ..
-            } = target
-                && let Some(spec) = self.active_arrays.get(target_name)
-            {
-                let Value::Array(cells) = context
-                    .variables
-                    .get(target_name)
-                    .and_then(|cell| cell.borrow().clone())
-                    .ok_or_else(|| runtime_error(span, "array is unavailable"))?
-                else {
-                    return Err(runtime_error(span, "array storage is invalid"));
-                };
-                read_character_array(&cells, spec, &input)
-                    .map_err(|message| runtime_error(span, message))?;
-                continue;
-            }
-            let value =
-                parse_input_value(ty, &input).map_err(|message| runtime_error(span, message))?;
-            let cell = self.lvalue_cell(
-                target,
-                context.declarations,
-                context.variables,
-                context.constants,
-                context.routines,
-                context.executed_steps,
-                context.control,
-            )?;
-            *cell.borrow_mut() = Some(value);
+            self.read_target(target, span, Some(handle), context.reborrow())?;
         }
         Ok(())
     }
@@ -583,6 +629,7 @@ impl<H: Host> Interpreter<H> {
             self.host
                 .write_file_text(handle, text.as_ref())
                 .map_err(|message| RuntimeError {
+                    source: None,
                     span,
                     message: format!("writing file failed: {message}"),
                 })?;
@@ -597,13 +644,11 @@ impl<H: Host> Interpreter<H> {
         context: ExecutionContext<'_>,
     ) -> Result<(), RuntimeError> {
         let handle = open_file_handle(name, context.variables, span)?;
-        self.host
-            .close_file(handle)
+        self.close_tracked_file(handle)
             .map_err(|message| RuntimeError {
+                source: None,
                 span,
                 message: format!("closing file failed: {message}"),
-            })?;
-        set_variable(context.variables, name, Value::File(None));
-        Ok(())
+            })
     }
 }

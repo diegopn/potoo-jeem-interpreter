@@ -89,6 +89,62 @@ impl<H: Host> Interpreter<H> {
                 )?;
                 record_field_cell_from_cell(&element, fields, *span)
             }
+            LValue::FieldIndex {
+                name,
+                record_indexes,
+                fields,
+                indexes,
+                span,
+            } => {
+                let spec = array_spec_for_path(
+                    name,
+                    fields,
+                    declarations,
+                    &self.active_arrays,
+                    &self.active_records,
+                )
+                .cloned()
+                .ok_or_else(|| runtime_error(*span, "record field is not an array"))?;
+                let base = if let Some(record_indexes) = record_indexes {
+                    LValue::IndexedField {
+                        name: name.clone(),
+                        indexes: record_indexes.clone(),
+                        fields: fields.clone(),
+                        span: *span,
+                    }
+                } else {
+                    LValue::Field {
+                        name: name.clone(),
+                        fields: fields.clone(),
+                        span: *span,
+                    }
+                };
+                let root = self.lvalue_cell(
+                    &base,
+                    declarations,
+                    variables,
+                    constants,
+                    routines,
+                    executed_steps,
+                    control,
+                )?;
+                let mut values = Vec::with_capacity(indexes.len());
+                for index in indexes {
+                    match self.eval(
+                        index,
+                        declarations,
+                        variables,
+                        constants,
+                        routines,
+                        executed_steps,
+                        control,
+                    )? {
+                        Value::Integer(value) => values.push(value),
+                        _ => return Err(runtime_error(*span, "array index must be an integer")),
+                    }
+                }
+                array_cell_at(&root, &spec, &values, &self.active_records, name, *span)
+            }
             LValue::Field { name, fields, span } => {
                 if constants.contains_key(name) {
                     return Err(runtime_error(*span, "constant record cannot be changed"));
@@ -259,6 +315,21 @@ pub(super) fn array_element_cell(
     let spec = arrays
         .get(name)
         .ok_or_else(|| runtime_error(span, format!("`{name}` is not a declared array")))?;
+    let root = variables
+        .entry(name.to_owned())
+        .or_insert_with(|| Rc::new(RefCell::new(Some(make_array_value(spec)))))
+        .clone();
+    array_cell_at(&root, spec, indexes, record_types, name, span)
+}
+
+fn array_cell_at(
+    root: &VariableCell,
+    spec: &ArraySpec,
+    indexes: &[i64],
+    record_types: &HashMap<u16, RecordDefinition>,
+    name: &str,
+    span: Span,
+) -> Result<VariableCell, RuntimeError> {
     if indexes.len() != spec.dimensions.len() {
         return Err(runtime_error(
             span,
@@ -282,12 +353,8 @@ pub(super) fn array_element_cell(
             .and_then(|offset| offset.checked_add(*index as usize - 1))
             .ok_or_else(|| runtime_error(span, "array index overflow"))?;
     }
-    let root = variables
-        .entry(name.to_owned())
-        .or_insert_with(|| Rc::new(RefCell::new(Some(make_array_value(spec)))))
-        .clone();
-    let array = root.borrow().clone();
-    let Some(Value::Array(elements)) = array else {
+    let array = root.borrow();
+    let Some(Value::Array(elements)) = array.as_ref() else {
         return Err(runtime_error(
             span,
             format!("`{name}` has invalid array storage"),
@@ -311,6 +378,32 @@ pub(super) fn runtime_lvalue_type(
     record_types: &HashMap<u16, RecordDefinition>,
 ) -> Result<Type, RuntimeError> {
     match target {
+        LValue::FieldIndex {
+            name,
+            record_indexes,
+            fields,
+            span,
+            ..
+        } => {
+            let base = if let Some(record_indexes) = record_indexes {
+                LValue::IndexedField {
+                    name: name.clone(),
+                    indexes: record_indexes.clone(),
+                    fields: fields.clone(),
+                    span: *span,
+                }
+            } else {
+                LValue::Field {
+                    name: name.clone(),
+                    fields: fields.clone(),
+                    span: *span,
+                }
+            };
+            runtime_lvalue_type(&base, declarations, record_types).and_then(|ty| {
+                array_element_type(ty)
+                    .ok_or_else(|| runtime_error(*span, "record field is not an array"))
+            })
+        }
         LValue::Variable { name, span } => declarations
             .get(name)
             .map(|(ty, _)| *ty)

@@ -15,7 +15,11 @@ impl<H: Host> Interpreter<H> {
         caller_control: &mut ControlFlow,
     ) -> Result<Option<Value>, RuntimeError> {
         if let Some(library) = builtin_library(name)
-            && !self.active_libraries.contains(library)
+            && (!self.active_libraries.contains(library)
+                || self
+                    .library_spans
+                    .get(library)
+                    .is_none_or(|at| at.line > call_span.line))
         {
             return Err(runtime_error(
                 call_span,
@@ -81,6 +85,35 @@ impl<H: Host> Interpreter<H> {
         Ok(None)
     }
 
+    fn check_word_shape(
+        &self,
+        argument: &Expr,
+        declarations: &HashMap<String, (Type, Span)>,
+        span: Span,
+    ) -> Result<(), RuntimeError> {
+        let (name, fields) = match argument {
+            Expr::Variable(name, _) => (name.as_str(), &[][..]),
+            Expr::Field(name, fields, _) | Expr::IndexedField(name, _, fields, _) => {
+                (name.as_str(), fields.as_slice())
+            }
+            _ => return Ok(()),
+        };
+        if let Some(spec) = array_spec_for_path(
+            name,
+            fields,
+            declarations,
+            &self.active_arrays,
+            &self.active_records,
+        ) && (spec.element_type != Type::Character || spec.dimensions.len() != 1)
+        {
+            return Err(runtime_error(
+                span,
+                "word operations require a one-dimensional character array",
+            ));
+        }
+        Ok(())
+    }
+
     fn call_word_builtins(
         &mut self,
         name: &str,
@@ -88,6 +121,9 @@ impl<H: Host> Interpreter<H> {
         call_span: Span,
         context: ExecutionContext<'_>,
     ) -> Result<Option<Value>, RuntimeError> {
+        for argument in arguments {
+            self.check_word_shape(argument, context.declarations, call_span)?;
+        }
         if matches!(name, "أنسخ_كلمة" | "نسخ_كلمة") {
             self.check_runtime_arity(name, arguments, 2, call_span)?;
             let source = self.eval(
@@ -167,6 +203,7 @@ impl<H: Host> Interpreter<H> {
                     "palette output needs a declared array variable",
                 ));
             };
+            self.check_word_shape(&arguments[1], context.declarations, call_span)?;
             let path_value = self.eval(
                 &arguments[1],
                 context.declarations,
@@ -181,6 +218,9 @@ impl<H: Host> Interpreter<H> {
                 self.active_arrays.get(array_name).cloned().ok_or_else(|| {
                     runtime_error(call_span, "palette array shape is unavailable")
                 })?;
+            if spec.dimensions.len() != 1 {
+                return Err(runtime_error(call_span, "palette must be one-dimensional"));
+            }
             let Type::Record(color_type_id) = spec.element_type else {
                 return Err(runtime_error(
                     call_span,
@@ -273,6 +313,12 @@ impl<H: Host> Interpreter<H> {
             let Value::Integer(mut palette_index) = values[0] else {
                 return Err(runtime_error(call_span, "`أنتقي_اللون` needs an integer"));
             };
+            if palette_index < 0 {
+                return Err(runtime_error(
+                    call_span,
+                    "palette index must be nonnegative",
+                ));
+            }
             let mut channels = [0.0; 3];
             for channel in &mut channels {
                 let quotient = palette_index / 2;
@@ -308,21 +354,6 @@ impl<H: Host> Interpreter<H> {
     ) -> Result<Option<Value>, RuntimeError> {
         if name == "أجعل_عقدي" {
             self.check_runtime_arity(name, arguments, 3, call_span)?;
-            let values = self.evaluate_arguments(
-                arguments,
-                context.declarations,
-                context.constants,
-                context.routines,
-                context.variables,
-                context.executed_steps,
-                context.control,
-            )?;
-            let record_type_id =
-                complex_record_type_id(&values[0], &self.active_records, call_span)?;
-            let real = numeric_to_f64(&values[1])
-                .ok_or_else(|| runtime_error(call_span, "real component must be numeric"))?;
-            let imaginary = numeric_to_f64(&values[2])
-                .ok_or_else(|| runtime_error(call_span, "imaginary component must be numeric"))?;
             let target = self.argument_cell(
                 &arguments[0],
                 call_span,
@@ -333,6 +364,27 @@ impl<H: Host> Interpreter<H> {
                 context.executed_steps,
                 context.control,
             )?;
+            let record_type_id = complex_record_type_id(
+                target
+                    .borrow()
+                    .as_ref()
+                    .ok_or_else(|| runtime_error(call_span, "complex value is uninitialized"))?,
+                &self.active_records,
+                call_span,
+            )?;
+            let values = self.evaluate_arguments(
+                &arguments[1..],
+                context.declarations,
+                context.constants,
+                context.routines,
+                context.variables,
+                context.executed_steps,
+                context.control,
+            )?;
+            let real = numeric_to_f64(&values[0])
+                .ok_or_else(|| runtime_error(call_span, "real component must be numeric"))?;
+            let imaginary = numeric_to_f64(&values[1])
+                .ok_or_else(|| runtime_error(call_span, "imaginary component must be numeric"))?;
             write_record_real_fields(
                 &target,
                 record_type_id,
@@ -344,8 +396,9 @@ impl<H: Host> Interpreter<H> {
         if matches!(name, "أجمع_عقدي" | "أضرب_عقدي" | "مرافق_عقدي") {
             let arity = if name == "مرافق_عقدي" { 2 } else { 3 };
             self.check_runtime_arity(name, arguments, arity, call_span)?;
+            let result_index = arity - 1;
             let values = self.evaluate_arguments(
-                arguments,
+                &arguments[..result_index],
                 context.declarations,
                 context.constants,
                 context.routines,
@@ -369,9 +422,6 @@ impl<H: Host> Interpreter<H> {
                     )
                 }
             };
-            let result_index = arity - 1;
-            let result_type_id =
-                complex_record_type_id(&values[result_index], &self.active_records, call_span)?;
             let target = self.argument_cell(
                 &arguments[result_index],
                 call_span,
@@ -381,6 +431,14 @@ impl<H: Host> Interpreter<H> {
                 context.variables,
                 context.executed_steps,
                 context.control,
+            )?;
+            let result_type_id = complex_record_type_id(
+                target
+                    .borrow()
+                    .as_ref()
+                    .ok_or_else(|| runtime_error(call_span, "complex value is uninitialized"))?,
+                &self.active_records,
+                call_span,
             )?;
             write_record_real_fields(
                 &target,
@@ -442,7 +500,7 @@ impl<H: Host> Interpreter<H> {
         if name == "طويلة_عقدي" {
             let (_, real, imaginary) =
                 complex_components(&values[0], &self.active_records, call_span)?;
-            let value = (real * real + imaginary * imaginary).sqrt();
+            let value = real.hypot(imaginary);
             return value
                 .is_finite()
                 .then_some(Some(Value::Real(value)))
@@ -477,7 +535,7 @@ impl<H: Host> Interpreter<H> {
             self.host
                 .output(&Value::Real(real).to_string())
                 .map_err(|message| runtime_error(call_span, format!("output failed: {message}")))?;
-            if imaginary > 0.0 {
+            if imaginary >= 0.0 {
                 self.host.output(" + ").map_err(|message| {
                     runtime_error(call_span, format!("output failed: {message}"))
                 })?;
@@ -527,26 +585,10 @@ pub(super) fn open_file_handle(
     }
 }
 
-pub(super) fn builtin_library(name: &str) -> Option<&'static str> {
-    match name {
-        "ظل" | "تظل" | "باقي" | "تدوير" => Some("رياضيات"),
-        "أبجدي" | "عكس" | "طول_الكلمة" | "أنسخ_كلمة" | "نسخ_كلمة" | "أقارن_كلمتين" => {
-            Some("حروف")
-        }
-        "أقرأ_لوحة_ألوان" | "أنتقي_اللون" => Some("ألوان"),
-        "أجعل_عقدي"
-        | "أجمع_عقدي"
-        | "أضرب_عقدي"
-        | "مرافق_عقدي"
-        | "طويلة_عقدي"
-        | "أرسم_عقدي"
-        | "أقرأ_عقدي"
-        | "أكتب_عقدي" => Some("الأعداد العقدية"),
-        _ => None,
-    }
-}
-
 pub(super) fn character_array_text(value: &Value, span: Span) -> Result<String, RuntimeError> {
+    if let Value::Text(text) = value {
+        return Ok(text.clone());
+    }
     let Value::Array(cells) = value else {
         return Err(runtime_error(span, "expected a character array"));
     };
@@ -641,6 +683,9 @@ pub(super) fn write_record_real_fields(
     values: [(&str, f64); 2],
     span: Span,
 ) -> Result<(), RuntimeError> {
+    if values.iter().any(|(_, value)| !value.is_finite()) {
+        return Err(runtime_error(span, "complex result is not finite"));
+    }
     let value = target.borrow();
     let Some(value) = value.as_ref() else {
         return Err(runtime_error(span, "record target is uninitialized"));

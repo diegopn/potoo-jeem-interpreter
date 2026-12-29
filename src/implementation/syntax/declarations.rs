@@ -44,6 +44,7 @@ impl Parser<'_> {
         self.local_declarations = Some(local_declarations);
         self.local_arrays = Some(HashMap::new());
         self.local_constants = Some(HashMap::new());
+        self.local_constant_spans = Some(HashMap::new());
         self.in_routine = true;
         self.at += 1;
         let routine_body = (|| {
@@ -54,6 +55,7 @@ impl Parser<'_> {
         let declarations = self.local_declarations.take().unwrap_or_default();
         let arrays = self.local_arrays.take().unwrap_or_default();
         let constants = self.local_constants.take().unwrap_or_default();
+        let constant_spans = self.local_constant_spans.take().unwrap_or_default();
         let statements = routine_body?;
         self.routines.insert(
             name.clone(),
@@ -63,6 +65,7 @@ impl Parser<'_> {
                 visible_globals,
                 visible_constants,
                 constants,
+                constant_spans,
                 visible_arrays,
                 declarations,
                 arrays,
@@ -109,6 +112,7 @@ impl Parser<'_> {
                 &self.record_names,
                 &self.type_aliases,
                 &constants,
+                &self.libraries,
             )?;
             self.type_aliases
                 .insert(name.to_owned(), TypeAlias { ty, array_spec });
@@ -130,8 +134,8 @@ impl Parser<'_> {
                     ("صفر", Value::Integer(0)),
                     ("أكبر_عدد_صغير", Value::Integer(1 << 15)),
                     ("أكبر_عدد_صحيح", Value::Integer(1 << 31)),
-                    ("أكبر_عدد_حقيقي", Value::Real(1.7e308)),
-                    ("أصغر_عدد_حقيقي", Value::Real(1.7e-308)),
+                    ("أكبر_عدد_حقيقي", Value::Real(1.7_f64.powi(308))),
+                    ("أصغر_عدد_حقيقي", Value::Real(1.7_f64.powi(-308))),
                 ] {
                     if self.constants.contains_key(name)
                         || self.declarations.contains_key(name)
@@ -360,6 +364,7 @@ impl Parser<'_> {
                 &self.record_names,
                 &self.type_aliases,
                 &constants,
+                &self.libraries,
             )?;
             for field_name in field_names.split(['،', ',']).map(str::trim) {
                 if !valid_name(field_name) {
@@ -435,6 +440,7 @@ impl Parser<'_> {
             &self.record_names,
             &self.type_aliases,
             &constants,
+            &self.libraries,
         )?;
         for name in names.split(['،', ',']).map(str::trim) {
             if !valid_name(name) {
@@ -513,6 +519,12 @@ impl Parser<'_> {
             ));
         }
         let expression = parse_expr(line, value_source.trim())?;
+        if let Some(library) = missing_constant_library(&expression, &self.libraries) {
+            return Err(diagnostic(
+                span(line, 1),
+                format!("constant expression requires library `{library}`"),
+            ));
+        }
         let mut visible_constants = self.constants.clone();
         if let Some(local_constants) = &self.local_constants {
             visible_constants.extend(local_constants.clone());
@@ -521,7 +533,11 @@ impl Parser<'_> {
             .map_err(|error| diagnostic(span(line, 1), error))?;
         if let Some(local_constants) = &mut self.local_constants {
             local_constants.insert(name.to_owned(), value);
+            if let Some(spans) = &mut self.local_constant_spans {
+                spans.insert(name.to_owned(), span(line, 1));
+            }
         } else {
+            self.constant_spans.insert(name.to_owned(), span(line, 1));
             self.constants.insert(name.to_owned(), value);
         }
         Ok(())
@@ -564,6 +580,7 @@ impl Parser<'_> {
             ));
         }
         Err(Diagnostic {
+            source: None,
             span: Span {
                 line: self.lines.last().map_or(1, |line| line.number),
                 column: 1,

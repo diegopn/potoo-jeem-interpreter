@@ -155,11 +155,113 @@ fn cli_rejects_malformed_source_with_useful_diagnostic() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.starts_with("1:"),
+        stderr.contains(".jeem:1:1:"),
         "missing source line and column: {stderr}"
     );
     assert!(
         stderr.to_lowercase().contains("unsupported statement"),
         "missing useful diagnostic: {stderr}"
+    );
+}
+
+#[test]
+fn complex_magnitude_avoids_intermediate_overflow() {
+    let output = run_source(
+        "أدرج \"الأعداد العقدية\"\nالمتحول ز: عقدي\nأجعل_عقدي(ز، 10.0 ^ 200، 0)\nأكتب طويلة_عقدي(ز)\n",
+        &[],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let magnitude: f64 = String::from_utf8(output.stdout).unwrap().parse().unwrap();
+    assert!((magnitude / 1e200 - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn complex_output_separates_zero_and_negative_components() {
+    for (imaginary, expected) in [("0", "1 + 0 ت"), ("2", "1 + 2 ت"), ("-2", "1-2 ت")] {
+        let source = format!(
+            "أدرج \"الأعداد العقدية\"\nالمتحول ز: عقدي\nأجعل_عقدي(ز، 1، {imaginary})\nأكتب_عقدي(ز)\n"
+        );
+        assert_output(&run_source(&source, &[], None), expected.as_bytes());
+    }
+}
+
+#[test]
+fn complex_overflow_is_reported_before_output() {
+    let output = run_source(
+        "أدرج \"الأعداد العقدية\"\nالمتحول ز: عقدي\nأجعل_عقدي(ز، 10.0 ^ 200، 0)\nأضرب_عقدي(ز، ز، ز)\nأكتب_عقدي(ز)\n",
+        &[],
+        None,
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not finite"));
+}
+
+#[test]
+fn cli_distinguishes_empty_line_from_end_of_input() {
+    let source = "أدرج \"حروف\"\nالمتحول ق: صفيفة[4] من حرف\nأقرأ ق\nأكتب طول_الكلمة(ق)\n";
+    let empty_stream = run_source(source, &[], Some(b""));
+    assert!(!empty_stream.status.success());
+    assert!(String::from_utf8_lossy(&empty_stream.stderr).contains("end of input"));
+    assert_output(&run_source(source, &[], Some(b"\n")), b"0");
+    assert_output(&run_source(source, &[], Some(b"abc\n")), b"3");
+}
+
+#[test]
+fn cli_rejects_extra_arguments() {
+    let source = SourceFile::new("jeem", "أكتب 1\n");
+    let output = Command::new(env!("CARGO_BIN_EXE_potoo-jeem"))
+        .arg(&source.0)
+        .arg("extra")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("usage:"));
+    assert!(
+        !Command::new(env!("CARGO_BIN_EXE_potoo-jeem"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn range_stops_when_next_value_would_overflow() {
+    let source = "المتحول س: صحيح\nأكرر من س = 2147483646 إلى 2147483647 بخطوة 2\n{\nأكتب س\n}\n";
+    assert_output(&run_source(source, &[], None), b"2147483646");
+}
+
+#[test]
+fn tangent_preserves_sign_near_asymptote() {
+    for (angle, positive) in [("1.57079", true), ("1.5708", false)] {
+        let source = format!("أدرج \"رياضيات\"\nأكتب ظل({angle})\n");
+        let output = run_source(&source, &[], None);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: f64 = String::from_utf8(output.stdout).unwrap().parse().unwrap();
+        assert_eq!(result.is_sign_positive(), positive);
+        assert!(result.abs() > 100_000.0 && result.abs() < 10_000_000.0);
+    }
+}
+
+#[test]
+fn cli_reports_the_path_and_position_of_an_included_file() {
+    let library = SourceFile::new("jeem", "!! تعليق\nالمتحول س: مجهول");
+    let name = library.0.file_stem().unwrap().to_str().unwrap();
+    let output = run_source(&format!("أدرج \"{name}\""), &[], None);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let column = "المتحول س: ".chars().count() + 1;
+    assert!(
+        stderr.starts_with(&format!("{}:2:{column}:", library.0.display())),
+        "{stderr}"
     );
 }

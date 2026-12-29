@@ -11,12 +11,42 @@ impl<H: Host> Interpreter<H> {
         executed_steps: &mut u64,
         control: &mut ControlFlow,
     ) -> Result<Value, RuntimeError> {
+        if self.execution_depth >= MAX_EXECUTION_DEPTH {
+            return Err(runtime_error(
+                expression_span(expression),
+                "execution nesting limit exceeded",
+            ));
+        }
+        self.execution_depth += 1;
+        let result = self.eval_inner(
+            expression,
+            declarations,
+            variables,
+            constants,
+            routines,
+            executed_steps,
+            control,
+        );
+        self.execution_depth -= 1;
+        result
+    }
+
+    fn eval_inner(
+        &mut self,
+        expression: &Expr,
+        declarations: &HashMap<String, (Type, Span)>,
+        variables: &mut HashMap<String, VariableCell>,
+        constants: &HashMap<String, Value>,
+        routines: &HashMap<String, Routine>,
+        executed_steps: &mut u64,
+        control: &mut ControlFlow,
+    ) -> Result<Value, RuntimeError> {
         match expression {
-            Expr::Integer(value) => Ok(Value::Integer(*value)),
-            Expr::Real(value) => Ok(Value::Real(*value)),
-            Expr::Logical(value) => Ok(Value::Logical(*value)),
-            Expr::Text(value) => Ok(Value::Text(value.clone())),
-            Expr::Character(value) => Ok(Value::Character(*value)),
+            Expr::Integer(value, _) => Ok(Value::Integer(*value)),
+            Expr::Real(value, _) => Ok(Value::Real(*value)),
+            Expr::Logical(value, _) => Ok(Value::Logical(*value)),
+            Expr::Text(value, _) => Ok(Value::Text(value.clone())),
+            Expr::Character(value, _) => Ok(Value::Character(*value)),
             Expr::Variable(name, at) => variables
                 .get(name)
                 .and_then(|cell| cell.borrow().clone())
@@ -91,6 +121,27 @@ impl<H: Host> Interpreter<H> {
                     )
                 })
             }
+            Expr::FieldIndex(name, record_indexes, fields, indexes, at) => {
+                let target = LValue::FieldIndex {
+                    name: name.clone(),
+                    record_indexes: record_indexes.clone(),
+                    fields: fields.clone(),
+                    indexes: indexes.clone(),
+                    span: *at,
+                };
+                let cell = self.lvalue_cell(
+                    &target,
+                    declarations,
+                    variables,
+                    constants,
+                    routines,
+                    executed_steps,
+                    control,
+                )?;
+                cell.borrow()
+                    .clone()
+                    .ok_or_else(|| runtime_error(*at, "record array element is uninitialized"))
+            }
             Expr::Field(name, fields, at) => {
                 if constants.contains_key(name) {
                     return Err(runtime_error(
@@ -106,8 +157,8 @@ impl<H: Host> Interpreter<H> {
                     )
                 })
             }
-            Expr::Call(name, args, at) => self
-                .call_routine(
+            Expr::Call(name, args, at) => {
+                let value = self.call_routine(
                     name,
                     args,
                     *at,
@@ -117,13 +168,17 @@ impl<H: Host> Interpreter<H> {
                     variables,
                     executed_steps,
                     control,
-                )?
-                .ok_or_else(|| {
+                )?;
+                if matches!(control, ControlFlow::Halt) {
+                    return Err(runtime_error(*at, "execution halted"));
+                }
+                value.ok_or_else(|| {
                     runtime_error(
                         *at,
                         "algorithm without a return value used as an expression",
                     )
-                }),
+                })
+            }
             Expr::Unary(operand, operator, at) => {
                 let value = self.eval(
                     operand,
@@ -134,7 +189,9 @@ impl<H: Host> Interpreter<H> {
                     executed_steps,
                     control,
                 )?;
+                let value = numeric_character(value, *at)?;
                 match (operator, value) {
+                    (Unary::Positive, value @ (Value::Integer(_) | Value::Real(_))) => Ok(value),
                     (Unary::Not, Value::Logical(value)) => Ok(Value::Logical(!value)),
                     (Unary::Negate, Value::Integer(value)) => value
                         .checked_neg()
@@ -168,7 +225,7 @@ impl<H: Host> Interpreter<H> {
                 if *operator == Arithmetic::Or && left == Value::Logical(true) {
                     return Ok(Value::Logical(true));
                 }
-                let right = self.eval(
+                let right_value = self.eval(
                     right,
                     declarations,
                     variables,
@@ -177,7 +234,15 @@ impl<H: Host> Interpreter<H> {
                     executed_steps,
                     control,
                 )?;
-                eval_binary(left, *operator, right, *at)
+                let left = if *operator == Arithmetic::Power
+                    && !matches!(right.as_ref(), Expr::Integer(value, _) if *value >= 0)
+                    && let Value::Integer(value) = left
+                {
+                    Value::Real(value as f64)
+                } else {
+                    left
+                };
+                eval_binary(left, *operator, right_value, *at)
             }
         }
     }

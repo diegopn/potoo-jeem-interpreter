@@ -23,6 +23,7 @@ pub enum FileMode {
     Write,
 }
 
+/// One-based line and Unicode scalar column in the original source.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Span {
     pub line: usize,
@@ -32,11 +33,16 @@ pub struct Span {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub span: Span,
+    /// Included file name, or None for the main source.
+    pub source: Option<String>,
     pub message: String,
 }
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(source) = &self.source {
+            write!(f, "{source}:")?;
+        }
         write!(
             f,
             "{}:{}: {}",
@@ -122,13 +128,22 @@ impl fmt::Display for Value {
 
 #[derive(Clone, Debug)]
 pub struct Program {
+    origins: Vec<syntax::LineOrigin>,
     declarations: HashMap<String, (Type, Span)>,
     arrays: HashMap<String, ArraySpec>,
     record_types: HashMap<u16, RecordDefinition>,
     constants: HashMap<String, Value>,
+    constant_spans: HashMap<String, Span>,
+    library_spans: HashMap<String, Span>,
     routines: HashMap<String, Routine>,
     libraries: HashSet<String>,
     statements: Vec<Stmt>,
+}
+
+impl Program {
+    fn locate(&self, span: Span) -> (Span, Option<String>) {
+        syntax::locate(&self.origins, span)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +166,7 @@ struct Routine {
     visible_globals: HashMap<String, (Type, Span)>,
     visible_constants: HashMap<String, Value>,
     constants: HashMap<String, Value>,
+    constant_spans: HashMap<String, Span>,
     visible_arrays: HashMap<String, ArraySpec>,
     declarations: HashMap<String, (Type, Span)>,
     arrays: HashMap<String, ArraySpec>,
@@ -196,6 +212,13 @@ enum LValue {
     Field {
         name: String,
         fields: Vec<String>,
+        span: Span,
+    },
+    FieldIndex {
+        name: String,
+        record_indexes: Option<Vec<Expr>>,
+        fields: Vec<String>,
+        indexes: Vec<Expr>,
         span: Span,
     },
 }
@@ -330,15 +353,16 @@ enum DrawGeometry {
 
 #[derive(Clone, Debug)]
 enum Expr {
-    Integer(i64),
-    Real(f64),
-    Logical(bool),
-    Text(String),
-    Character(char),
+    Integer(i64, Span),
+    Real(f64, Span),
+    Logical(bool, Span),
+    Text(String, Span),
+    Character(char, Span),
     Variable(String, Span),
     Index(String, Vec<Expr>, Span),
     IndexedField(String, Vec<Expr>, Vec<String>, Span),
     Field(String, Vec<String>, Span),
+    FieldIndex(String, Option<Vec<Expr>>, Vec<String>, Vec<Expr>, Span),
     Call(String, Vec<Expr>, Span),
     Unary(Box<Expr>, Unary, Span),
     Binary(Box<Expr>, Arithmetic, Box<Expr>, Span),
@@ -369,6 +393,7 @@ enum Arithmetic {
 
 #[derive(Clone, Copy, Debug)]
 enum Unary {
+    Positive,
     Negate,
     Not,
     Absolute,

@@ -72,6 +72,13 @@ impl<H: Host> Interpreter<H> {
                 fields: fields.clone(),
                 span,
             },
+            Expr::FieldIndex(name, record_indexes, fields, indexes, _) => LValue::FieldIndex {
+                name: name.clone(),
+                record_indexes: record_indexes.clone(),
+                fields: fields.clone(),
+                indexes: indexes.clone(),
+                span,
+            },
             Expr::Field(name, fields, _) => LValue::Field {
                 name: name.clone(),
                 fields: fields.clone(),
@@ -119,7 +126,7 @@ impl<H: Host> Interpreter<H> {
         executed_steps: &mut u64,
         caller_control: &mut ControlFlow,
     ) -> Result<Option<Value>, RuntimeError> {
-        let Some(routine) = routines.get(name).cloned() else {
+        let Some(routine) = routines.get(name) else {
             if !is_builtin_name(name) {
                 return Err(runtime_error(call_span, format!("unknown routine {name}")));
             }
@@ -139,12 +146,6 @@ impl<H: Host> Interpreter<H> {
             return Err(runtime_error(
                 call_span,
                 format!("wrong argument count for {name}"),
-            ));
-        }
-        if self.call_depth >= 256 {
-            return Err(runtime_error(
-                call_span,
-                "routine call-depth limit exceeded",
             ));
         }
         enum Binding {
@@ -293,6 +294,36 @@ impl<H: Host> Interpreter<H> {
                             caller_control,
                         )?
                     }
+                    Expr::FieldIndex(name, record_indexes, fields, indexes, at)
+                        if runtime_lvalue_type(
+                            &LValue::FieldIndex {
+                                name: name.clone(),
+                                record_indexes: record_indexes.clone(),
+                                fields: fields.clone(),
+                                indexes: indexes.clone(),
+                                span: *at,
+                            },
+                            caller_declarations,
+                            &self.active_records,
+                        )
+                        .is_ok_and(|ty| ty == parameter.ty) =>
+                    {
+                        self.lvalue_cell(
+                            &LValue::FieldIndex {
+                                name: name.clone(),
+                                record_indexes: record_indexes.clone(),
+                                fields: fields.clone(),
+                                indexes: indexes.clone(),
+                                span: *at,
+                            },
+                            caller_declarations,
+                            variables,
+                            caller_constants,
+                            routines,
+                            executed_steps,
+                            caller_control,
+                        )?
+                    }
                     Expr::Field(name, fields, at)
                         if runtime_lvalue_type(
                             &LValue::Field {
@@ -329,8 +360,12 @@ impl<H: Host> Interpreter<H> {
                             executed_steps,
                             caller_control,
                         )?;
-                        let value = coerce_parameter(value, parameter.ty)
-                            .ok_or_else(|| runtime_error(call_span, "argument type mismatch"))?;
+                        let value = coerce_parameter(value, parameter.ty).ok_or_else(|| {
+                            runtime_error(
+                                call_span,
+                                "argument type mismatch or value outside the declared range",
+                            )
+                        })?;
                         bindings.push(Binding::Value(value));
                         continue;
                     }
@@ -346,12 +381,17 @@ impl<H: Host> Interpreter<H> {
                     executed_steps,
                     caller_control,
                 )?;
-                let value = coerce_parameter(value, parameter.ty)
-                    .ok_or_else(|| runtime_error(call_span, "argument type mismatch"))?;
+                let value = coerce_parameter(value, parameter.ty).ok_or_else(|| {
+                    runtime_error(
+                        call_span,
+                        "argument type mismatch or value outside the declared range",
+                    )
+                })?;
                 bindings.push(Binding::Value(value));
             }
         }
-        let mut frame: HashMap<String, VariableCell> = variables
+        let mut frame: HashMap<String, VariableCell> = self
+            .global_variables
             .iter()
             .filter(|(name, _)| {
                 routine.visible_globals.contains_key(*name)
@@ -361,6 +401,8 @@ impl<H: Host> Interpreter<H> {
             .collect();
         let previous_arrays =
             std::mem::replace(&mut self.active_arrays, routine.visible_arrays.clone());
+        self.active_arrays
+            .retain(|name, _| !routine.declarations.contains_key(name));
         self.active_arrays.extend(routine.arrays.clone());
         for (name, spec) in &routine.arrays {
             frame.insert(
@@ -379,7 +421,8 @@ impl<H: Host> Interpreter<H> {
                 );
             }
         }
-        let constants = routine.visible_constants.clone();
+        let mut constants = routine.visible_constants.clone();
+        constants.extend(routine.constants.clone());
         for (parameter, binding) in routine.parameters.iter().zip(bindings) {
             match binding {
                 Binding::Reference(cell) => {
@@ -400,7 +443,6 @@ impl<H: Host> Interpreter<H> {
         }
         let mut declarations = routine.visible_globals.clone();
         declarations.extend(routine.declarations.clone());
-        self.call_depth += 1;
         let mut flow = ControlFlow::Continue;
         let context = ExecutionContext {
             declarations: &declarations,
@@ -411,7 +453,6 @@ impl<H: Host> Interpreter<H> {
             control: &mut flow,
         };
         let result = self.execute_block(&routine.statements, context);
-        self.call_depth -= 1;
         self.active_arrays = previous_arrays;
         result?;
         match flow {
@@ -429,9 +470,14 @@ impl<H: Host> Interpreter<H> {
                     routine.span,
                     "function returned without a value",
                 )),
-                (Some(ty), Some(value)) => coerce_assignment(value, ty)
-                    .map(Some)
-                    .ok_or_else(|| runtime_error(routine.span, "function return type mismatch")),
+                (Some(ty), Some(value)) => {
+                    coerce_assignment(value, ty).map(Some).ok_or_else(|| {
+                        runtime_error(
+                            routine.span,
+                            "function return type mismatch or value outside the declared range",
+                        )
+                    })
+                }
             },
             ControlFlow::Continue if routine.return_type.is_some() => Err(runtime_error(
                 routine.span,

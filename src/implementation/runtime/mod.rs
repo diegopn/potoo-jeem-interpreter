@@ -4,11 +4,16 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeError {
     pub span: Span,
+    /// Included file name, or None for the main source.
+    pub source: Option<String>,
     pub message: String,
 }
 
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(source) = &self.source {
+            write!(f, "{source}:")?;
+        }
         write!(
             f,
             "{}:{}: {}",
@@ -37,6 +42,7 @@ pub trait Host {
         Err("drawing service is unavailable".to_owned())
     }
 
+    /// Draw in Cartesian coordinates, with the origin at the lower left and Y increasing upward.
     fn draw_command(&mut self, command: DrawingCommand) -> Result<(), String> {
         if let DrawingCommand::Circle { center, diameter } = command {
             self.draw_circle(Circle {
@@ -49,6 +55,9 @@ pub trait Host {
         }
     }
 
+    /// Return a handle unique among this host's live files. The host owns the resource.
+    /// The interpreter closes it explicitly or when execution returns, including on errors.
+    /// Hosts must also release their resources if execution unwinds.
     fn open_file(&mut self, _path: &str, _mode: FileMode) -> Result<FileHandle, String> {
         Err("file service is unavailable".to_owned())
     }
@@ -61,10 +70,12 @@ pub trait Host {
         Err("file-writing service is unavailable".to_owned())
     }
 
+    /// Release the handle even on error. The interpreter will not retry a failed close.
     fn close_file(&mut self, _handle: FileHandle) -> Result<(), String> {
         Err("file service is unavailable".to_owned())
     }
 
+    /// Return the greatest X and Y coordinates on the drawing surface.
     fn drawing_bounds(&mut self) -> Result<(i64, i64), String> {
         Err("drawing surface dimensions are unavailable".to_owned())
     }
@@ -116,6 +127,7 @@ pub enum DrawingCommand {
     },
     FillTriangle([Point; 3]),
     FillCanvas(Option<Rgb>),
+    /// Without a position, continue after the previous label, initially at the upper right.
     Label {
         position: Option<Point>,
         values: Vec<String>,
@@ -135,13 +147,18 @@ pub struct Execution {
     pub executed_steps: u64,
 }
 
+const MAX_EXECUTION_DEPTH: usize = 32;
+
 pub struct Interpreter<H: Host> {
     host: H,
     step_limit: u64,
-    call_depth: usize,
+    execution_depth: usize,
+    global_variables: HashMap<String, VariableCell>,
+    open_files: Vec<(FileHandle, VariableCell, Span)>,
     active_arrays: HashMap<String, ArraySpec>,
     active_records: HashMap<u16, RecordDefinition>,
     active_libraries: HashSet<String>,
+    library_spans: HashMap<String, Span>,
 }
 
 impl<H: Host> Interpreter<H> {
@@ -149,10 +166,13 @@ impl<H: Host> Interpreter<H> {
         Self {
             host,
             step_limit: 1_000_000,
-            call_depth: 0,
+            execution_depth: 0,
+            global_variables: HashMap::new(),
+            open_files: Vec::new(),
             active_arrays: HashMap::new(),
             active_records: HashMap::new(),
             active_libraries: HashSet::new(),
+            library_spans: HashMap::new(),
         }
     }
 
@@ -179,6 +199,17 @@ impl<H: Host> Interpreter<H> {
         self.run_with_metadata(&program, arrays, records, libraries)
     }
 
+    fn close_tracked_file(&mut self, handle: FileHandle) -> Result<(), String> {
+        let index = self
+            .open_files
+            .iter()
+            .rposition(|(open, _, _)| *open == handle)
+            .ok_or_else(|| "file handle is not owned by this execution".to_owned())?;
+        let (_, cell, _) = self.open_files.remove(index);
+        *cell.borrow_mut() = Some(Value::File(None));
+        self.host.close_file(handle)
+    }
+
     fn run_with_metadata(
         mut self,
         program: &Program,
@@ -190,6 +221,7 @@ impl<H: Host> Interpreter<H> {
         self.active_arrays = arrays;
         self.active_records = records;
         self.active_libraries = libraries;
+        self.library_spans = program.library_spans.clone();
         for (name, spec) in &self.active_arrays {
             variables.insert(
                 name.clone(),
@@ -205,8 +237,13 @@ impl<H: Host> Interpreter<H> {
                         &self.active_records,
                     )))),
                 );
+            } else {
+                variables
+                    .entry(name.clone())
+                    .or_insert_with(|| Rc::new(RefCell::new(None)));
             }
         }
+        self.global_variables = variables.clone();
         let mut executed_steps = 0;
         let mut control = ControlFlow::Continue;
         let context = statements::ExecutionContext {
@@ -217,7 +254,24 @@ impl<H: Host> Interpreter<H> {
             executed_steps: &mut executed_steps,
             control: &mut control,
         };
-        self.execute_block(&program.statements, context)?;
+        let mut result = self.execute_block(&program.statements, context);
+        while let Some((handle, cell, span)) = self.open_files.pop() {
+            *cell.borrow_mut() = Some(Value::File(None));
+            if let Err(message) = self.host.close_file(handle) {
+                let message = format!("closing file failed: {message}");
+                match &mut result {
+                    Ok(()) => result = Err(runtime_error(span, message)),
+                    Err(error) => {
+                        error.message.push('\n');
+                        error.message.push_str(&message);
+                    }
+                }
+            }
+        }
+        result.map_err(|mut error| {
+            (error.span, error.source) = program.locate(error.span);
+            error
+        })?;
         if matches!(control, ControlFlow::Return(_)) {
             return Err(runtime_error(Span::default(), "return outside a routine"));
         }
@@ -234,6 +288,7 @@ impl<H: Host> Interpreter<H> {
 fn runtime_error(span: Span, message: impl Into<String>) -> RuntimeError {
     RuntimeError {
         span,
+        source: None,
         message: message.into(),
     }
 }
@@ -243,11 +298,11 @@ pub(super) fn eval_constant_expression(
     constants: &HashMap<String, Value>,
 ) -> Result<Value, String> {
     match expression {
-        Expr::Integer(value) => Ok(Value::Integer(*value)),
-        Expr::Real(value) => Ok(Value::Real(*value)),
-        Expr::Logical(value) => Ok(Value::Logical(*value)),
-        Expr::Text(value) => Ok(Value::Text(value.clone())),
-        Expr::Character(value) => Ok(Value::Character(*value)),
+        Expr::Integer(value, _) => Ok(Value::Integer(*value)),
+        Expr::Real(value, _) => Ok(Value::Real(*value)),
+        Expr::Logical(value, _) => Ok(Value::Logical(*value)),
+        Expr::Text(value, _) => Ok(Value::Text(value.clone())),
+        Expr::Character(value, _) => Ok(Value::Character(*value)),
         Expr::Variable(name, _) => constants
             .get(name)
             .cloned()
@@ -256,7 +311,9 @@ pub(super) fn eval_constant_expression(
         Expr::IndexedField(_, _, _, _) => {
             Err("constant expression cannot access an array-record field".to_owned())
         }
-        Expr::Field(_, _, _) => Err("constant expression cannot access a record field".to_owned()),
+        Expr::Field(_, _, _) | Expr::FieldIndex(_, _, _, _, _) => {
+            Err("constant expression cannot access a record field".to_owned())
+        }
         Expr::Call(name, arguments, span) => {
             if !is_builtin_name(name) {
                 return Err("constant expression cannot call a user routine".to_owned());
@@ -269,7 +326,9 @@ pub(super) fn eval_constant_expression(
         }
         Expr::Unary(operand, operator, span) => {
             let value = eval_constant_expression(operand, constants)?;
+            let value = numeric_character(value, *span).map_err(|error| error.message)?;
             match (operator, value) {
+                (Unary::Positive, value @ (Value::Integer(_) | Value::Real(_))) => Ok(value),
                 (Unary::Not, Value::Logical(value)) => Ok(Value::Logical(!value)),
                 (Unary::Negate, Value::Integer(value)) => {
                     value.checked_neg().map(Value::Integer).ok_or_else(|| {

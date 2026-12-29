@@ -4,7 +4,7 @@
 
 Implements Jeem parsing, analysis, expansion and execution, including drawing and external library loading through host-provided capabilities. This document describes the current local implementation and the boundaries future changes should preserve. The interpreter remains an independent Rust crate; IDE adapters and cross-interpreter orchestration belong outside this repository.
 
-- Package: `potoo-jeem-interpreter` `0.3.0`
+- Package: `potoo-jeem-interpreter` `0.4.0`
 - License: `GPL-3.0-or-later`
 - Repository: https://github.com/diegopn/potoo-jeem-interpreter
 - Executable target(s):
@@ -69,6 +69,7 @@ The library surface and its host traits are defined in `src/lib.rs` and the modu
 
 The integration-test files currently present are:
 
+- `tests/audit_regressions.rs`
 - `tests/cli.rs`
 - `tests/language.rs`
 - `tests/performance.rs`

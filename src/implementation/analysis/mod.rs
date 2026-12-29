@@ -8,6 +8,20 @@ use statements::check_statements;
 
 pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
+    check_input_shapes(
+        &program.statements,
+        &program.declarations,
+        &program.arrays,
+        &program.record_types,
+        &mut diagnostics,
+    );
+    check_source_order(
+        &program.statements,
+        &program.constant_spans,
+        &program.library_spans,
+        &program.routines,
+        &mut diagnostics,
+    );
     check_statements(
         &program.statements,
         &program.declarations,
@@ -17,8 +31,27 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
         &mut diagnostics,
     );
     for routine in program.routines.values() {
+        let mut spans = program.constant_spans.clone();
+        spans.extend(routine.constant_spans.clone());
+        check_source_order(
+            &routine.statements,
+            &spans,
+            &program.library_spans,
+            &program.routines,
+            &mut diagnostics,
+        );
         let mut declarations = routine.visible_globals.clone();
         declarations.extend(routine.declarations.clone());
+        let mut arrays = routine.visible_arrays.clone();
+        arrays.retain(|name, _| !routine.declarations.contains_key(name));
+        arrays.extend(routine.arrays.clone());
+        check_input_shapes(
+            &routine.statements,
+            &declarations,
+            &arrays,
+            &program.record_types,
+            &mut diagnostics,
+        );
         let mut constants = routine.visible_constants.clone();
         constants.extend(routine.constants.clone());
         check_statements(
@@ -42,8 +75,96 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
     if diagnostics.is_empty() {
         Ok(())
     } else {
+        for error in &mut diagnostics {
+            (error.span, error.source) = program.locate(error.span);
+        }
         Err(diagnostics)
     }
+}
+
+fn check_input_shapes(
+    statements: &[Stmt],
+    declarations: &HashMap<String, (Type, Span)>,
+    arrays: &HashMap<String, ArraySpec>,
+    records: &HashMap<u16, RecordDefinition>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for statement in statements {
+        match statement {
+            Stmt::Read { targets, span } | Stmt::ReadFile { targets, span, .. } => {
+                for target in targets {
+                    let (name, fields) = match target {
+                        LValue::Variable { name, .. } => (name.as_str(), &[][..]),
+                        LValue::Field { name, fields, .. }
+                        | LValue::IndexedField { name, fields, .. } => {
+                            (name.as_str(), fields.as_slice())
+                        }
+                        _ => continue,
+                    };
+                    if let Some(spec) =
+                        array_spec_for_path(name, fields, declarations, arrays, records)
+                        && spec.element_type == Type::Character
+                        && spec.dimensions.len() != 1
+                    {
+                        diagnostics.push(diagnostic(
+                            *span,
+                            "text input requires a one-dimensional character array",
+                        ));
+                    }
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::RepeatUntil { body, .. }
+            | Stmt::Counted { body, .. }
+            | Stmt::For { body, .. } => {
+                check_input_shapes(body, declarations, arrays, records, diagnostics)
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                check_input_shapes(then_body, declarations, arrays, records, diagnostics);
+                check_input_shapes(else_body, declarations, arrays, records, diagnostics);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_source_order(
+    statements: &[Stmt],
+    constants: &HashMap<String, Span>,
+    libraries: &HashMap<String, Span>,
+    routines: &HashMap<String, Routine>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    visit_statements(statements, &mut |expression| match expression {
+        Expr::Variable(name, at)
+            if constants
+                .get(name)
+                .is_some_and(|declared| declared.line > at.line) =>
+        {
+            diagnostics.push(diagnostic(
+                *at,
+                format!("constant `{name}` is not declared yet"),
+            ));
+        }
+        Expr::Call(name, _, at) => {
+            if !routines.contains_key(name)
+                && let Some(library) = builtin_library(name)
+                && libraries
+                    .get(library)
+                    .is_none_or(|declared| declared.line > at.line)
+            {
+                diagnostics.push(diagnostic(
+                    *at,
+                    format!("`{name}` requires prior inclusion of `{library}`"),
+                ));
+            }
+        }
+        _ => {}
+    });
 }
 
 fn add_point_expressions<'a>(expressions: &mut Vec<&'a Expr>, point: &'a (Expr, Expr)) {
@@ -51,7 +172,7 @@ fn add_point_expressions<'a>(expressions: &mut Vec<&'a Expr>, point: &'a (Expr, 
     expressions.push(&point.1);
 }
 
-fn drawing_numeric_expressions(geometry: &DrawGeometry) -> Vec<&Expr> {
+pub(super) fn drawing_numeric_expressions(geometry: &DrawGeometry) -> Vec<&Expr> {
     let mut expressions = Vec::new();
     match geometry {
         DrawGeometry::Point(x, y) => {
@@ -147,6 +268,9 @@ fn assignment_compatible(expected: Type, actual: Type) -> bool {
         || matches!(expected, Type::Real) && matches!(actual, Type::Integer | Type::SmallInteger)
         || expected == Type::SmallInteger && actual == Type::Integer
         || matches!(expected, Type::Integer) && actual == Type::SmallInteger
+        || matches!(expected, Type::Integer | Type::SmallInteger | Type::Real)
+            && actual == Type::Character
+        || expected == Type::Character && matches!(actual, Type::Integer | Type::SmallInteger)
 }
 
 fn parameter_compatible(expected: Type, actual: Type) -> bool {
@@ -336,13 +460,14 @@ pub(super) fn expression_span(expression: &Expr) -> Span {
         | Expr::Index(_, _, span)
         | Expr::IndexedField(_, _, _, span)
         | Expr::Field(_, _, span)
+        | Expr::FieldIndex(_, _, _, _, span)
+        | Expr::Integer(_, span)
+        | Expr::Real(_, span)
+        | Expr::Logical(_, span)
+        | Expr::Text(_, span)
+        | Expr::Character(_, span)
         | Expr::Call(_, _, span)
         | Expr::Unary(_, _, span)
         | Expr::Binary(_, _, _, span) => *span,
-        Expr::Integer(_)
-        | Expr::Real(_)
-        | Expr::Logical(_)
-        | Expr::Text(_)
-        | Expr::Character(_) => Span::default(),
     }
 }

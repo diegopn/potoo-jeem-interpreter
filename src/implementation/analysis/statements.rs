@@ -28,13 +28,17 @@ pub(super) fn check_statements(
                         LValue::Variable { name, .. } => name,
                         LValue::Index { .. }
                         | LValue::IndexedField { .. }
-                        | LValue::Field { .. } => unreachable!(),
+                        | LValue::Field { .. }
+                        | LValue::FieldIndex { .. } => unreachable!(),
                     };
                     diagnostics.push(diagnostic(
                         *span,
                         format!("cannot assign to constant `{name}`"),
                     ));
                 } else if let Some(expected) = expected {
+                    if expected == Type::File {
+                        diagnostics.push(diagnostic(*span, "file assignment is not supported"));
+                    }
                     if array_element_type(expected).is_some() || expected == Type::Array {
                         diagnostics
                             .push(diagnostic(*span, "whole-array assignment is not defined"));
@@ -87,6 +91,9 @@ pub(super) fn check_statements(
                                 ));
                             }
                         }
+                        Some(Type::Record(_) | Type::RecordArray(_) | Type::Array | Type::Text) => diagnostics.push(diagnostic(
+                            *span, "input requires a numeric or character target",
+                        )),
                         Some(_) => {}
                         None => {}
                     }
@@ -262,6 +269,23 @@ pub(super) fn check_statements(
                 );
             }
             Stmt::Draw { geometry, span } => {
+                if let DrawGeometry::Label { values, .. } = geometry {
+                    for value in values {
+                        if let OutputPart::Expression(expression) = value {
+                            check_expr(
+                                expression,
+                                declarations,
+                                constants,
+                                routines,
+                                record_types,
+                                diagnostics,
+                            );
+                        } else if matches!(value, OutputPart::Newline) {
+                            diagnostics
+                                .push(diagnostic(*span, "newline is not a drawing-label value"));
+                        }
+                    }
+                }
                 for expression in drawing_numeric_expressions(geometry) {
                     if let Some(actual) = expression_type(
                         expression,
@@ -327,7 +351,13 @@ pub(super) fn check_statements(
                         record_types,
                         diagnostics,
                     ) {
-                        Some(Type::Pointer | Type::File | Type::Record(_) | Type::Array) => {
+                        Some(
+                            Type::Pointer
+                            | Type::File
+                            | Type::Logical
+                            | Type::Record(_)
+                            | Type::Array,
+                        ) => {
                             diagnostics.push(diagnostic(
                                 *span,
                                 "file input requires a scalar target or a character array",
@@ -389,18 +419,7 @@ pub(super) fn check_statements(
                     diagnostics,
                 );
             }
-            Stmt::Return { value, .. } => {
-                if let Some(value) = value {
-                    check_expr(
-                        value,
-                        declarations,
-                        constants,
-                        routines,
-                        record_types,
-                        diagnostics,
-                    );
-                }
-            }
+            Stmt::Return { .. } => {}
             Stmt::Terminate { .. } => {}
         }
     }
