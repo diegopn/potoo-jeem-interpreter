@@ -6,9 +6,38 @@ use super::*;
 
 impl Parser<'_> {
     pub(super) fn block(&mut self, nested: bool) -> Result<Vec<Stmt>, Diagnostic> {
+        self.block_until(nested, false)
+    }
+
+    fn block_until(
+        &mut self,
+        nested: bool,
+        accepts_postcondition: bool,
+    ) -> Result<Vec<Stmt>, Diagnostic> {
+        if self.block_depth >= MAX_BLOCK_DEPTH {
+            return Err(diagnostic(
+                Span {
+                    line: self.at + 1,
+                    column: 1,
+                },
+                "block nesting limit exceeded",
+            ));
+        }
+        self.block_depth += 1;
+        let result = self.block_until_inner(nested, accepts_postcondition);
+        self.block_depth -= 1;
+        result
+    }
+
+    fn block_until_inner(
+        &mut self,
+        nested: bool,
+        accepts_postcondition: bool,
+    ) -> Result<Vec<Stmt>, Diagnostic> {
         let mut statements = Vec::new();
         while self.at < self.lines.len() {
-            let line = self.lines[self.at].clone();
+            let mut line = self.lines[self.at].clone();
+            line.nesting = self.block_depth - 1;
             let text = line.text.trim();
             if text.is_empty() || text.starts_with("!!") {
                 self.at += 1;
@@ -25,6 +54,12 @@ impl Parser<'_> {
                 && let Some(condition_source) = text.strip_prefix('}').map(str::trim_start)
                 && let Some(condition_source) = condition_source.strip_prefix("حتى")
             {
+                if !accepts_postcondition {
+                    return Err(diagnostic(
+                        span(&line, 1),
+                        "postcondition can only close a repeat block",
+                    ));
+                }
                 self.post_condition = Some(parse_condition(&line, condition_source.trim())?);
                 self.at += 1;
                 return Ok(statements);
@@ -96,29 +131,6 @@ impl Parser<'_> {
                 self.at += 1;
                 continue;
             }
-            if let Some(rest) = text.strip_prefix("أقرأ ") {
-                let targets = split_output_parts(rest)
-                    .into_iter()
-                    .map(|target| parse_lvalue(&line, target.trim()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if targets.is_empty() {
-                    return Err(diagnostic(
-                        span(&line, 1),
-                        "`أقرأ` needs at least one variable",
-                    ));
-                }
-                statements.push(Stmt::Read {
-                    targets,
-                    span: span(&line, 1),
-                });
-                self.at += 1;
-                continue;
-            }
-            if let Some(rest) = text.strip_prefix("أكتب ") {
-                statements.push(parse_write(&line, rest)?);
-                self.at += 1;
-                continue;
-            }
             if let Some(rest) = text.strip_prefix("أدرج ") {
                 let library = parse_text_constant(rest.trim()).ok_or_else(|| {
                     diagnostic(
@@ -127,6 +139,14 @@ impl Parser<'_> {
                     )
                 })?;
                 self.register_builtin_library(&line, &library)?;
+                if library == "ألوان" {
+                    self.constant_spans
+                        .entry("عدد_الألوان_الأعظمي".to_owned())
+                        .or_insert(span(&line, 1));
+                }
+                self.library_spans
+                    .entry(library.clone())
+                    .or_insert(span(&line, 1));
                 self.libraries.insert(library);
                 self.at += 1;
                 continue;
@@ -215,6 +235,29 @@ impl Parser<'_> {
                 self.at += 1;
                 continue;
             }
+            if let Some(rest) = text.strip_prefix("أقرأ ") {
+                let targets = split_output_parts(rest)
+                    .into_iter()
+                    .map(|target| parse_lvalue(&line, target.trim()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if targets.is_empty() {
+                    return Err(diagnostic(
+                        span(&line, 1),
+                        "`أقرأ` needs at least one variable",
+                    ));
+                }
+                statements.push(Stmt::Read {
+                    targets,
+                    span: span(&line, 1),
+                });
+                self.at += 1;
+                continue;
+            }
+            if let Some(rest) = text.strip_prefix("أكتب ") {
+                statements.push(parse_write(&line, rest)?);
+                self.at += 1;
+                continue;
+            }
             if let Some(name) = text.strip_prefix("أغلق ") {
                 let name = name.trim();
                 if !valid_name(name) {
@@ -228,6 +271,18 @@ impl Parser<'_> {
                 continue;
             }
             if let Some(rest) = text.strip_prefix("إذا ") {
+                if let Some((condition, then_body, else_body)) =
+                    parse_inline_if(&line, rest, self.in_routine)?
+                {
+                    statements.push(Stmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                        span: span(&line, 1),
+                    });
+                    self.at += 1;
+                    continue;
+                }
                 let condition = parse_condition(&line, rest)?;
                 self.at += 1;
                 self.open_brace()?;
@@ -283,7 +338,7 @@ impl Parser<'_> {
                 self.at += 1;
                 self.open_brace()?;
                 self.post_condition = None;
-                let body = self.block(true)?;
+                let body = self.block_until(true, true)?;
                 let condition = self.post_condition.take().ok_or_else(|| {
                     diagnostic(
                         span(&line, 1),
@@ -312,7 +367,7 @@ impl Parser<'_> {
                 continue;
             }
             let call_source = text.strip_prefix("أنفذ ").unwrap_or(text);
-            if let Some((name, arguments)) = parse_call(&line, call_source)? {
+            if let Some((name, arguments)) = parse_call(&line, call_source, 0)? {
                 statements.push(Stmt::Call {
                     name,
                     arguments,
@@ -352,6 +407,7 @@ impl Parser<'_> {
         }
         if nested {
             return Err(Diagnostic {
+                source: None,
                 span: Span {
                     line: self.lines.last().map_or(1, |line| line.number),
                     column: 1,
@@ -361,4 +417,115 @@ impl Parser<'_> {
         }
         Ok(statements)
     }
+}
+
+fn top_level_word<'a>(source: &'a str, words: &[&str]) -> Option<(usize, &'a str)> {
+    let mut quoted = false;
+    let mut depth = 0usize;
+    let mut literal_end = 0;
+    for (index, character) in source.char_indices() {
+        if index < literal_end {
+            continue;
+        }
+        if !quoted && let Some(end) = character_literal_end(source, index) {
+            literal_end = end;
+            continue;
+        }
+        if character == '"' && !is_escaped_quote(source, index) {
+            quoted = !quoted;
+        } else if !quoted {
+            match character {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                _ if depth == 0 && index > 0 && source[..index].ends_with(char::is_whitespace) => {
+                    for &word in words {
+                        if let Some(rest) = source[index..].strip_prefix(word)
+                            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                        {
+                            return Some((index, &source[index..index + word.len()]));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn parse_inline_if(
+    line: &SourceLine,
+    source: &str,
+    in_routine: bool,
+) -> Result<Option<(Condition, Vec<Stmt>, Vec<Stmt>)>, Diagnostic> {
+    let Some((at, _)) = top_level_word(source, &["أكتب", "أجعل", "أقرأ", "أنفذ", "أرجع", "أنتهي"])
+    else {
+        return Ok(None);
+    };
+    let condition = parse_condition(line, source[..at].trim())?;
+    let body = source[at..].trim();
+    let (then_source, else_source) = match top_level_word(body, &["وإلا"]) {
+        Some((at, word)) => (body[..at].trim(), Some(body[at + word.len()..].trim())),
+        None => (body, None),
+    };
+    let then_body = vec![parse_inline_statement(line, then_source, in_routine)?];
+    let else_body = else_source
+        .map(|source| {
+            parse_inline_statement(line, source, in_routine).map(|statement| vec![statement])
+        })
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Some((condition, then_body, else_body)))
+}
+
+fn parse_inline_statement(
+    line: &SourceLine,
+    source: &str,
+    in_routine: bool,
+) -> Result<Stmt, Diagnostic> {
+    if let Some(rest) = source.strip_prefix("أكتب ") {
+        return parse_write(line, rest);
+    }
+    if let Some(rest) = source.strip_prefix("أجعل ") {
+        return parse_assignment(line, rest);
+    }
+    if let Some(rest) = source.strip_prefix("أقرأ ") {
+        let targets = split_output_parts(rest)
+            .into_iter()
+            .map(|target| parse_lvalue(line, target.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Stmt::Read {
+            targets,
+            span: span(line, 1),
+        });
+    }
+    if source == "أنتهي" {
+        return Ok(Stmt::Terminate {
+            span: span(line, 1),
+        });
+    }
+    if in_routine && (source == "أرجع" || source.starts_with("أرجع ")) {
+        let value = source
+            .strip_prefix("أرجع")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| parse_expr(line, value))
+            .transpose()?;
+        return Ok(Stmt::Return {
+            value,
+            span: span(line, 1),
+        });
+    }
+    let call = source.strip_prefix("أنفذ ").unwrap_or(source);
+    if let Some((name, arguments)) = parse_call(line, call, 0)? {
+        return Ok(Stmt::Call {
+            name,
+            arguments,
+            span: span(line, 1),
+        });
+    }
+    Err(diagnostic(
+        span(line, 1),
+        "unsupported inline conditional statement",
+    ))
 }

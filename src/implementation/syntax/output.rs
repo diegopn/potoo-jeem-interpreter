@@ -1,5 +1,5 @@
 use super::expressions::parse_expr;
-use super::grammar::span;
+use super::grammar::{source_span, span};
 use super::*;
 
 pub(super) fn parse_write(line: &SourceLine, text: &str) -> Result<Stmt, Diagnostic> {
@@ -22,7 +22,7 @@ pub(super) fn parse_output_parts(
         } else if part.starts_with('"') && part.ends_with('"') && part.len() >= 2 {
             let text = parse_text_constant(part).ok_or_else(|| {
                 diagnostic(
-                    span(line, 1),
+                    source_span(line, part),
                     "nested quotes are unsupported in output statements",
                 )
             })?;
@@ -46,7 +46,15 @@ pub(super) fn split_output_parts(text: &str) -> Vec<&str> {
     let mut parenthesis_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut quoted = false;
+    let mut literal_end = 0;
     for (index, character) in text.char_indices() {
+        if index < literal_end {
+            continue;
+        }
+        if !quoted && let Some(end) = super::expressions::character_literal_end(text, index) {
+            literal_end = end;
+            continue;
+        }
         if character == '"' && !is_escaped_quote(text, index) {
             quoted = !quoted;
         } else if !quoted && character == '(' {

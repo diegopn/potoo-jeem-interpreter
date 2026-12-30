@@ -1,13 +1,77 @@
 use super::*;
+use std::cmp::Ordering;
+
+// The course uses Windows-1256 character codes for numeric operations.
+const WINDOWS_1256: [char; 128] = [
+    '\u{20ac}', '\u{67e}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2c6}', '\u{2030}', '\u{679}', '\u{2039}', '\u{152}', '\u{686}', '\u{698}', '\u{688}',
+    '\u{6af}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{6a9}', '\u{2122}', '\u{691}', '\u{203a}', '\u{153}', '\u{200c}', '\u{200d}', '\u{6ba}',
+    '\u{a0}', '\u{60c}', '\u{a2}', '\u{a3}', '\u{a4}', '\u{a5}', '\u{a6}', '\u{a7}', '\u{a8}',
+    '\u{a9}', '\u{6be}', '\u{ab}', '\u{ac}', '\u{ad}', '\u{ae}', '\u{af}', '\u{b0}', '\u{b1}',
+    '\u{b2}', '\u{b3}', '\u{b4}', '\u{b5}', '\u{b6}', '\u{b7}', '\u{b8}', '\u{b9}', '\u{61b}',
+    '\u{bb}', '\u{bc}', '\u{bd}', '\u{be}', '\u{61f}', '\u{6c1}', '\u{621}', '\u{622}', '\u{623}',
+    '\u{624}', '\u{625}', '\u{626}', '\u{627}', '\u{628}', '\u{629}', '\u{62a}', '\u{62b}',
+    '\u{62c}', '\u{62d}', '\u{62e}', '\u{62f}', '\u{630}', '\u{631}', '\u{632}', '\u{633}',
+    '\u{634}', '\u{635}', '\u{636}', '\u{d7}', '\u{637}', '\u{638}', '\u{639}', '\u{63a}',
+    '\u{640}', '\u{641}', '\u{642}', '\u{643}', '\u{e0}', '\u{644}', '\u{e2}', '\u{645}',
+    '\u{646}', '\u{647}', '\u{648}', '\u{e7}', '\u{e8}', '\u{e9}', '\u{ea}', '\u{eb}', '\u{649}',
+    '\u{64a}', '\u{ee}', '\u{ef}', '\u{64b}', '\u{64c}', '\u{64d}', '\u{64e}', '\u{f4}', '\u{64f}',
+    '\u{650}', '\u{f7}', '\u{651}', '\u{f9}', '\u{652}', '\u{fb}', '\u{fc}', '\u{200e}',
+    '\u{200f}', '\u{6d2}',
+];
+
+fn character_code(value: char) -> Option<i64> {
+    if value.is_ascii() {
+        Some(value as i64)
+    } else {
+        WINDOWS_1256
+            .iter()
+            .position(|&character| character == value)
+            .map(|index| index as i64 + 128)
+    }
+}
+
+fn code_character(value: i64) -> Option<char> {
+    match u8::try_from(value).ok()? {
+        byte @ 0..=127 => Some(byte as char),
+        byte => Some(WINDOWS_1256[usize::from(byte - 128)]),
+    }
+}
+
+pub(super) fn numeric_character(value: Value, span: Span) -> Result<Value, RuntimeError> {
+    match value {
+        Value::Character(character) => character_code(character)
+            .map(Value::Integer)
+            .ok_or_else(|| runtime_error(span, "character is not representable in Windows-1256")),
+        value => Ok(value),
+    }
+}
+
+fn checked_integer(value: i64, expected: Type) -> Option<Value> {
+    let fits = match expected {
+        Type::Integer => i32::try_from(value).is_ok(),
+        Type::SmallInteger => i16::try_from(value).is_ok(),
+        _ => false,
+    };
+    fits.then_some(Value::Integer(value))
+}
 
 pub(super) fn coerce_assignment(value: Value, expected: Type) -> Option<Value> {
     match (value, expected) {
         (Value::Integer(value), Type::Real) => Some(Value::Real(value as f64)),
-        (Value::Integer(value), Type::SmallInteger | Type::Integer) => Some(Value::Integer(value)),
+        (Value::Integer(value), Type::SmallInteger | Type::Integer) => {
+            checked_integer(value, expected)
+        }
         (Value::Real(value), Type::Real) => Some(Value::Real(value)),
         (Value::Logical(value), Type::Logical) => Some(Value::Logical(value)),
         (Value::Character(value), Type::Character) => Some(Value::Character(value)),
-        (Value::File(value), Type::File) => Some(Value::File(value)),
+        (Value::Character(value), Type::Integer | Type::SmallInteger) => {
+            checked_integer(character_code(value)?, expected)
+        }
+        (Value::Character(value), Type::Real) => Some(Value::Real(character_code(value)? as f64)),
+        (Value::Integer(value), Type::Character) => code_character(value).map(Value::Character),
+
         (Value::Pointer(value), Type::Pointer) => Some(Value::Pointer(value)),
         (value @ Value::Record { type_id, .. }, Type::Record(expected)) if type_id == expected => {
             Some(clone_value_deep(&value))
@@ -17,26 +81,7 @@ pub(super) fn coerce_assignment(value: Value, expected: Type) -> Option<Value> {
 }
 
 pub(super) fn coerce_parameter(value: Value, expected: Type) -> Option<Value> {
-    match (value, expected) {
-        (Value::Integer(value), Type::Real) => Some(Value::Real(value as f64)),
-        (Value::Integer(value), Type::SmallInteger | Type::Integer) => Some(Value::Integer(value)),
-        (Value::Integer(value), Type::Character) => {
-            char::from_u32(u32::try_from(value).ok()?).map(Value::Character)
-        }
-        (Value::Real(value), Type::Real) => Some(Value::Real(value)),
-        (Value::Logical(value), Type::Logical) => Some(Value::Logical(value)),
-        (Value::Character(value), Type::Character) => Some(Value::Character(value)),
-        (Value::Character(value), Type::Real) => Some(Value::Real(value as u32 as f64)),
-        (Value::Character(value), Type::SmallInteger | Type::Integer) => {
-            Some(Value::Integer(value as u32 as i64))
-        }
-        (Value::File(value), Type::File) => Some(Value::File(value)),
-        (Value::Pointer(value), Type::Pointer) => Some(Value::Pointer(value)),
-        (value @ Value::Record { type_id, .. }, Type::Record(expected)) if type_id == expected => {
-            Some(clone_value_deep(&value))
-        }
-        _ => None,
-    }
+    coerce_assignment(value, expected)
 }
 
 pub(super) fn parse_input_value(ty: Type, input: &str) -> Result<Value, String> {
@@ -45,8 +90,9 @@ pub(super) fn parse_input_value(ty: Type, input: &str) -> Result<Value, String> 
     match ty {
         Type::Integer | Type::SmallInteger => normalized
             .parse::<i64>()
-            .map(Value::Integer)
-            .map_err(|_| "expected an integer input".to_owned()),
+            .ok()
+            .and_then(|value| checked_integer(value, ty))
+            .ok_or_else(|| "expected an integer within the declared range".to_owned()),
         Type::Real => normalized
             .parse::<f64>()
             .ok()
@@ -89,6 +135,7 @@ pub(super) fn parse_input_value(ty: Type, input: &str) -> Result<Value, String> 
 pub(super) fn numeric_to_f64(value: &Value) -> Option<f64> {
     match value {
         Value::Integer(value) => Some(*value as f64),
+        Value::Character(value) => character_code(*value).map(|code| code as f64),
         Value::Real(value) => Some(*value),
         _ => None,
     }
@@ -124,19 +171,21 @@ pub(super) fn evaluate_builtin(
                 format!("built-in `{name}` expects two arguments"),
             ));
         }
-        let (Value::Integer(dividend), Value::Integer(divisor)) = (&arguments[0], &arguments[1])
-        else {
+        let (Value::Integer(dividend), Value::Integer(divisor)) = (
+            numeric_character(arguments[0].clone(), span)?,
+            numeric_character(arguments[1].clone(), span)?,
+        ) else {
             return Err(runtime_error(
                 span,
                 format!("`{name}` needs integer arguments"),
             ));
         };
         let quotient = dividend
-            .checked_div(*divisor)
+            .checked_div(divisor)
             .ok_or_else(|| runtime_error(span, "integer division by zero or overflow"))?;
         if name == "باقي" {
             let multiple = quotient
-                .checked_mul(*divisor)
+                .checked_mul(divisor)
                 .ok_or_else(|| runtime_error(span, "integer remainder overflow"))?;
             return dividend
                 .checked_sub(multiple)
@@ -144,13 +193,13 @@ pub(super) fn evaluate_builtin(
                 .ok_or_else(|| runtime_error(span, "integer remainder overflow"));
         }
         let multiple = quotient
-            .checked_mul(*divisor)
+            .checked_mul(divisor)
             .ok_or_else(|| runtime_error(span, "rounded multiple overflow"))?;
-        if dividend == &multiple {
-            Ok(Value::Integer(*dividend))
+        if dividend == multiple {
+            Ok(Value::Integer(dividend))
         } else {
             multiple
-                .checked_add(*divisor)
+                .checked_add(divisor)
                 .map(Value::Integer)
                 .ok_or_else(|| runtime_error(span, "rounded multiple overflow"))
         }
@@ -194,11 +243,10 @@ pub(super) fn evaluate_builtin(
                 } else {
                     (number.cos(), number.sin())
                 };
-                let result = if denominator.abs() <= 0.000001 {
-                    1.7e308
-                } else {
-                    numerator / denominator
-                };
+                if denominator.abs() <= 0.000001 {
+                    return Ok(Value::Real(1.7_f64.powi(308)));
+                }
+                let result = numerator / denominator;
                 result
                     .is_finite()
                     .then_some(Value::Real(result))
@@ -213,10 +261,16 @@ pub(super) fn evaluate_builtin(
                     .then_some(Value::Real(result))
                     .ok_or_else(|| runtime_error(span, "`لغ` argument is outside its real domain"))
             }
-            ("صحيح", Value::Integer(value)) => Ok(Value::Integer(*value)),
+            ("صحيح", Value::Integer(value)) => checked_integer(*value, Type::Integer)
+                .ok_or_else(|| runtime_error(span, "`صحيح` result is outside the integer range")),
+            ("صحيح", Value::Character(value)) => {
+                character_code(*value).map(Value::Integer).ok_or_else(|| {
+                    runtime_error(span, "character is not representable in Windows-1256")
+                })
+            }
             ("صحيح", Value::Real(value)) if value.is_finite() => {
                 let truncated = value.trunc();
-                if truncated < i64::MIN as f64 || truncated >= -(i64::MIN as f64) {
+                if truncated < i32::MIN as f64 || truncated > i32::MAX as f64 {
                     Err(runtime_error(
                         span,
                         "`صحيح` result is outside the integer range",
@@ -247,6 +301,8 @@ pub(super) fn eval_binary(
     right: Value,
     span: Span,
 ) -> Result<Value, RuntimeError> {
+    let left = numeric_character(left, span)?;
+    let right = numeric_character(right, span)?;
     if matches!(
         operator,
         Arithmetic::Greater
@@ -262,7 +318,7 @@ pub(super) fn eval_binary(
             Arithmetic::Equal | Arithmetic::NotEqual => {
                 let equal = match (&left, &right) {
                     (Value::Integer(_) | Value::Real(_), Value::Integer(_) | Value::Real(_)) => {
-                        numeric_to_f64(&left) == numeric_to_f64(&right)
+                        numeric_order(&left, &right) == Some(Ordering::Equal)
                     }
                     _ => left == right,
                 };
@@ -286,15 +342,21 @@ pub(super) fn eval_binary(
             | Arithmetic::GreaterOrEqual
             | Arithmetic::Less
             | Arithmetic::LessOrEqual => {
-                let left_number = numeric_to_f64(&left)
-                    .ok_or_else(|| runtime_error(span, "comparison needs numeric values"))?;
-                let right_number = numeric_to_f64(&right)
-                    .ok_or_else(|| runtime_error(span, "comparison needs numeric values"))?;
+                if !matches!(&left, Value::Integer(_) | Value::Real(_))
+                    || !matches!(&right, Value::Integer(_) | Value::Real(_))
+                {
+                    return Err(runtime_error(span, "comparison needs numeric values"));
+                }
+                let order = numeric_order(&left, &right);
                 match operator {
-                    Arithmetic::Greater => left_number > right_number,
-                    Arithmetic::GreaterOrEqual => left_number >= right_number,
-                    Arithmetic::Less => left_number < right_number,
-                    Arithmetic::LessOrEqual => left_number <= right_number,
+                    Arithmetic::Greater => order == Some(Ordering::Greater),
+                    Arithmetic::GreaterOrEqual => {
+                        matches!(order, Some(Ordering::Greater | Ordering::Equal))
+                    }
+                    Arithmetic::Less => order == Some(Ordering::Less),
+                    Arithmetic::LessOrEqual => {
+                        matches!(order, Some(Ordering::Less | Ordering::Equal))
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -384,4 +446,76 @@ pub(super) fn eval_binary(
         .is_finite()
         .then_some(Value::Real(value))
         .ok_or_else(|| runtime_error(span, "real arithmetic overflow"))
+}
+
+fn numeric_order(left: &Value, right: &Value) -> Option<Ordering> {
+    match (left, right) {
+        (Value::Integer(a), Value::Integer(b)) => Some(a.cmp(b)),
+        (Value::Real(a), Value::Real(b)) => a.partial_cmp(b),
+        (Value::Integer(a), Value::Real(b)) => integer_real_order(*a, *b),
+        (Value::Real(a), Value::Integer(b)) => integer_real_order(*b, *a).map(Ordering::reverse),
+        _ => None,
+    }
+}
+
+fn integer_real_order(integer: i64, real: f64) -> Option<Ordering> {
+    if real.is_nan() {
+        return None;
+    }
+    // The upper bound is exclusive because i64::MAX rounds up as f64.
+    if real >= 9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Less);
+    }
+    if real < -9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Greater);
+    }
+    match integer.cmp(&(real as i64)) {
+        Ordering::Equal => 0.0_f64.partial_cmp(&real.fract()),
+        order => Some(order),
+    }
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+
+    #[test]
+    fn windows_1256_codes_round_trip() {
+        for code in 0..=255 {
+            assert_eq!(character_code(code_character(code).unwrap()), Some(code));
+        }
+    }
+
+    #[test]
+    fn compares_large_integers_without_rounding() {
+        assert_eq!(
+            numeric_order(
+                &Value::Integer(9_007_199_254_740_993),
+                &Value::Integer(9_007_199_254_740_992)
+            ),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            numeric_order(
+                &Value::Integer(9_007_199_254_740_993),
+                &Value::Real(9_007_199_254_740_992.0)
+            ),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            numeric_order(
+                &Value::Integer(i64::MAX),
+                &Value::Real(9_223_372_036_854_775_808.0)
+            ),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            numeric_order(&Value::Real(-1.5), &Value::Integer(-1)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            numeric_order(&Value::Real(f64::NAN), &Value::Integer(1)),
+            None
+        );
+    }
 }

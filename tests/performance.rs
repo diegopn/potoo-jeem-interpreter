@@ -121,4 +121,38 @@ fn parsing_and_runtime_avoid_repeated_line_and_loop_allocations() {
         array_allocations < 28_000_000,
         "initializing a 300,000-element array allocated {array_allocations} bytes"
     );
+
+    let measure = |source: &str| {
+        let program = parse(source).expect("performance source should parse");
+        check(&program).expect("performance source should pass checks");
+        reset_allocations();
+        Interpreter::new(QuietHost)
+            .run(&program)
+            .expect("performance source should run");
+        ALLOCATED_BYTES.load(Ordering::Relaxed)
+    };
+    let array_source = |iterations| {
+        format!(
+            "المتحول أ: صفيفة[10000] من صحيح\nالمتحول س: صحيح\nأجعل أ[1] = 1\nأكرر {iterations} مرة\n{{\nأجعل س = أ[1]\n}}"
+        )
+    };
+    let one = measure(&array_source(1));
+    let many = measure(&array_source(100));
+    assert!(
+        many.saturating_sub(one) < 30_000,
+        "indexed reads copied the array: {one} vs {many}"
+    );
+
+    let routine_source = |iterations| {
+        let inactive = "أكتب \"x\"\n".repeat(200);
+        format!(
+            "الخوارزمية اختبار()\n{{\nإذا خطأ\n{{\n{inactive}}}\n}}\nأكرر {iterations} مرة\n{{\nاختبار()\n}}"
+        )
+    };
+    let one = measure(&routine_source(1));
+    let many = measure(&routine_source(100));
+    assert!(
+        many.saturating_sub(one) < 100_000,
+        "calls copied inactive routine bodies: {one} vs {many}"
+    );
 }

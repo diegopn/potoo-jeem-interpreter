@@ -9,11 +9,11 @@ pub(super) fn expression_type(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Type> {
     match expression {
-        Expr::Integer(_) => Some(Type::Integer),
-        Expr::Real(_) => Some(Type::Real),
-        Expr::Logical(_) => Some(Type::Logical),
-        Expr::Text(_) => Some(Type::Text),
-        Expr::Character(_) => Some(Type::Character),
+        Expr::Integer(_, _) => Some(Type::Integer),
+        Expr::Real(_, _) => Some(Type::Real),
+        Expr::Logical(_, _) => Some(Type::Logical),
+        Expr::Text(_, _) => Some(Type::Text),
+        Expr::Character(_, _) => Some(Type::Character),
         Expr::Variable(name, span) => declarations
             .get(name)
             .filter(|(_, declared_at)| declared_at.line <= span.line)
@@ -94,6 +94,23 @@ pub(super) fn expression_type(
                 diagnostics,
             )
         }
+        Expr::FieldIndex(name, record_indexes, fields, indexes, span) => {
+            let target = LValue::FieldIndex {
+                name: name.clone(),
+                record_indexes: record_indexes.clone(),
+                fields: fields.clone(),
+                indexes: indexes.clone(),
+                span: *span,
+            };
+            lvalue_type(
+                &target,
+                declarations,
+                constants,
+                routines,
+                record_types,
+                diagnostics,
+            )
+        }
         Expr::Field(name, fields, span) => {
             let root_type = declarations
                 .get(name)
@@ -143,16 +160,20 @@ pub(super) fn expression_type(
                 return None;
             };
             match operator {
-                Unary::Negate | Unary::Absolute
+                Unary::Positive | Unary::Negate | Unary::Absolute
                     if matches!(
                         operand_type,
-                        Type::Integer | Type::SmallInteger | Type::Real
+                        Type::Integer | Type::SmallInteger | Type::Real | Type::Character
                     ) =>
                 {
-                    Some(operand_type)
+                    Some(if operand_type == Type::Character {
+                        Type::Integer
+                    } else {
+                        operand_type
+                    })
                 }
                 Unary::Not if operand_type == Type::Logical => Some(Type::Logical),
-                Unary::Negate | Unary::Absolute => {
+                Unary::Positive | Unary::Negate | Unary::Absolute => {
                     diagnostics.push(diagnostic(*span, "numeric unary operator needs a number"));
                     None
                 }
@@ -184,11 +205,13 @@ pub(super) fn expression_type(
                 | Arithmetic::GreaterOrEqual
                 | Arithmetic::Less
                 | Arithmetic::LessOrEqual
-                    if matches!(left_type, Type::Integer | Type::SmallInteger | Type::Real)
-                        && matches!(
-                            right_type,
-                            Type::Integer | Type::SmallInteger | Type::Real
-                        ) =>
+                    if matches!(
+                        left_type,
+                        Type::Integer | Type::SmallInteger | Type::Real | Type::Character
+                    ) && matches!(
+                        right_type,
+                        Type::Integer | Type::SmallInteger | Type::Real | Type::Character
+                    ) =>
                 {
                     Some(Type::Logical)
                 }
@@ -201,11 +224,13 @@ pub(super) fn expression_type(
                 }
                 Arithmetic::Equal | Arithmetic::NotEqual
                     if left_type == right_type
-                        || matches!(left_type, Type::Integer | Type::SmallInteger | Type::Real)
-                            && matches!(
-                                right_type,
-                                Type::Integer | Type::SmallInteger | Type::Real
-                            ) =>
+                        || matches!(
+                            left_type,
+                            Type::Integer | Type::SmallInteger | Type::Real | Type::Character
+                        ) && matches!(
+                            right_type,
+                            Type::Integer | Type::SmallInteger | Type::Real | Type::Character
+                        ) =>
                 {
                     Some(Type::Logical)
                 }
@@ -226,17 +251,29 @@ pub(super) fn expression_type(
                 | Arithmetic::Subtract
                 | Arithmetic::Multiply
                 | Arithmetic::Power
-                    if matches!(left_type, Type::Integer | Type::SmallInteger | Type::Real)
-                        && matches!(
-                            right_type,
-                            Type::Integer | Type::SmallInteger | Type::Real
-                        ) =>
+                    if matches!(
+                        left_type,
+                        Type::Integer | Type::SmallInteger | Type::Real | Type::Character
+                    ) && matches!(
+                        right_type,
+                        Type::Integer | Type::SmallInteger | Type::Real | Type::Character
+                    ) =>
                 {
-                    if *operator == Arithmetic::Power
-                        && left_type == Type::Integer
-                        && right_type == Type::Integer
-                    {
-                        Some(Type::Integer)
+                    if *operator == Arithmetic::Power {
+                        if matches!(right.as_ref(), Expr::Integer(value, _) if *value >= 0)
+                            && matches!(
+                                left_type,
+                                Type::Integer | Type::SmallInteger | Type::Character
+                            )
+                            && matches!(
+                                right_type,
+                                Type::Integer | Type::SmallInteger | Type::Character
+                            )
+                        {
+                            Some(Type::Integer)
+                        } else {
+                            Some(Type::Real)
+                        }
                     } else if *operator == Arithmetic::Divide
                         || left_type == Type::Real
                         || right_type == Type::Real
@@ -249,8 +286,13 @@ pub(super) fn expression_type(
                     }
                 }
                 Arithmetic::IntegerDivide
-                    if matches!(left_type, Type::Integer | Type::SmallInteger)
-                        && matches!(right_type, Type::Integer | Type::SmallInteger) =>
+                    if matches!(
+                        left_type,
+                        Type::Integer | Type::SmallInteger | Type::Character
+                    ) && matches!(
+                        right_type,
+                        Type::Integer | Type::SmallInteger | Type::Character
+                    ) =>
                 {
                     Some(Type::Integer)
                 }
@@ -262,11 +304,13 @@ pub(super) fn expression_type(
                     None
                 }
                 Arithmetic::Divide
-                    if matches!(left_type, Type::Integer | Type::SmallInteger | Type::Real)
-                        && matches!(
-                            right_type,
-                            Type::Integer | Type::SmallInteger | Type::Real
-                        ) =>
+                    if matches!(
+                        left_type,
+                        Type::Integer | Type::SmallInteger | Type::Real | Type::Character
+                    ) && matches!(
+                        right_type,
+                        Type::Integer | Type::SmallInteger | Type::Real | Type::Character
+                    ) =>
                 {
                     Some(Type::Real)
                 }
@@ -433,6 +477,57 @@ pub(super) fn lvalue_type(
                 diagnostics,
             )
         }
+        LValue::FieldIndex {
+            name,
+            record_indexes,
+            fields,
+            indexes,
+            span,
+        } => {
+            let base = if let Some(record_indexes) = record_indexes {
+                LValue::IndexedField {
+                    name: name.clone(),
+                    indexes: record_indexes.clone(),
+                    fields: fields.clone(),
+                    span: *span,
+                }
+            } else {
+                LValue::Field {
+                    name: name.clone(),
+                    fields: fields.clone(),
+                    span: *span,
+                }
+            };
+            let ty = lvalue_type(
+                &base,
+                declarations,
+                constants,
+                routines,
+                record_types,
+                diagnostics,
+            )?;
+            let Some(element) = array_element_type(ty) else {
+                diagnostics.push(diagnostic(*span, "record field is not an array"));
+                return None;
+            };
+            for index in indexes {
+                if let Some(actual) = expression_type(
+                    index,
+                    declarations,
+                    constants,
+                    routines,
+                    record_types,
+                    diagnostics,
+                ) && !matches!(actual, Type::Integer | Type::SmallInteger)
+                {
+                    diagnostics.push(diagnostic(
+                        expression_span(index),
+                        "array index must be an integer",
+                    ));
+                }
+            }
+            Some(element)
+        }
         LValue::Field { name, fields, span } => {
             if constants.contains_key(name) {
                 diagnostics.push(diagnostic(
@@ -484,6 +579,14 @@ pub(super) fn check_call_arguments(
             ));
         }
         for (argument, parameter) in arguments.iter().zip(&routine.parameters) {
+            if parameter.ty == Type::File
+                && (parameter.constant || !matches!(argument, Expr::Variable(_, _)))
+            {
+                diagnostics.push(diagnostic(
+                    expression_span(argument),
+                    "file parameters require a writable file variable",
+                ));
+            }
             if let Some(actual) = expression_type(
                 argument,
                 declarations,
@@ -551,12 +654,15 @@ pub(super) fn check_builtin_call(
 ) -> Option<Type> {
     let expected_types: &[&[Type]] = match name {
         "حدس" | "حدع" => &[],
-        "جذر" | "صحيح" | "جب" | "تجب" | "لغ" | "ظل" | "تظل" => {
-            &[&[Type::Integer, Type::SmallInteger, Type::Real]]
-        }
+        "جذر" | "صحيح" | "جب" | "تجب" | "لغ" | "ظل" | "تظل" => &[&[
+            Type::Integer,
+            Type::SmallInteger,
+            Type::Real,
+            Type::Character,
+        ]],
         "باقي" | "تدوير" => &[
-            &[Type::Integer, Type::SmallInteger],
-            &[Type::Integer, Type::SmallInteger],
+            &[Type::Integer, Type::SmallInteger, Type::Character],
+            &[Type::Integer, Type::SmallInteger, Type::Character],
         ],
         "أبجدي" => &[&[Type::Character]],
         "عكس" => &[&[Type::Logical]],
@@ -617,6 +723,13 @@ pub(super) fn check_builtin_call(
         let matches = accepted.iter().any(|expected| match (expected, actual) {
             (Type::Record(0), Type::Record(_)) => true,
             (Type::RecordArray(0), Type::RecordArray(_)) => true,
+            (Type::CharacterArray, Type::Text)
+                if matches!(name, "طول_الكلمة" | "أقارن_كلمتين")
+                    || (matches!(name, "أنسخ_كلمة" | "نسخ_كلمة") && index == 0)
+                    || (name == "أقرأ_لوحة_ألوان" && index == 1) =>
+            {
+                true
+            }
             (expected, actual) => expected == actual,
         });
         if !matches {
