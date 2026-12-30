@@ -30,7 +30,7 @@ fn run(source: &str) -> Result<String, String> {
 #[test]
 fn signs_bind_before_powers_as_in_the_course() {
     assert_eq!(
-        run("أكتب -2 ^ 2، \" / \"، -(2 ^ 2)، \" / \"، +3 ^ 2، \" / \"، 2 ^ -2").unwrap(),
+        run("أكتب -2 ^ 2، \" / \"، -(2 ^ 2)، \" / \"، +3 ^ 2، \" / \"، 2 ^ (-2)").unwrap(),
         "4 / -4 / 9 / 0.25"
     );
     assert_eq!(run("أكتب -1 ^ 0، -1 ^ 1، -1 ^ 2").unwrap(), "1-11");

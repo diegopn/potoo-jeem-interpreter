@@ -80,6 +80,12 @@ pub(super) fn parse_expr_at(
         {
             let left = source[..index].trim();
             let right = source[index + width..].trim();
+            if right.starts_with(['+', '-', '−']) {
+                return Err(diagnostic(
+                    source_span(line, right),
+                    "parenthesize a signed operand after a binary operator, for example 3 + (-2)",
+                ));
+            }
             if left.is_empty() || right.is_empty() {
                 return Err(diagnostic(
                     source_span(line, source),
@@ -97,6 +103,13 @@ pub(super) fn parse_expr_at(
     if let Some((index, width, operator)) =
         find_top_level_operator(source, &[("^", Arithmetic::Power)], true)
     {
+        let right = source[index + width..].trim();
+        if right.starts_with(['+', '-', '−']) {
+            return Err(diagnostic(
+                source_span(line, right),
+                "parenthesize a signed operand after a binary operator, for example 3 + (-2)",
+            ));
+        }
         return Ok(Expr::Binary(
             Box::new(parse_expr_at(line, &source[..index], depth + 1)?),
             operator,
