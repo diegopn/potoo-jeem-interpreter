@@ -525,10 +525,7 @@ impl Parser<'_> {
                 format!("constant expression requires library `{library}`"),
             ));
         }
-        let mut visible_constants = self.constants.clone();
-        if let Some(local_constants) = &self.local_constants {
-            visible_constants.extend(local_constants.clone());
-        }
+        let visible_constants = self.visible_constants();
         let value = eval_constant_expression(&expression, &visible_constants)
             .map_err(|error| diagnostic(span(line, 1), error))?;
         if let Some(local_constants) = &mut self.local_constants {
@@ -554,12 +551,17 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn visible_constants(&self) -> HashMap<String, Value> {
+    pub(super) fn visible_constants(&self) -> std::borrow::Cow<'_, HashMap<String, Value>> {
+        let Some(local) = self
+            .local_constants
+            .as_ref()
+            .filter(|local| !local.is_empty())
+        else {
+            return std::borrow::Cow::Borrowed(&self.constants);
+        };
         let mut visible = self.constants.clone();
-        if let Some(local) = &self.local_constants {
-            visible.extend(local.clone());
-        }
-        visible
+        visible.extend(local.clone());
+        std::borrow::Cow::Owned(visible)
     }
 
     pub(super) fn open_brace(&mut self) -> Result<(), Diagnostic> {

@@ -4,7 +4,7 @@
 
 Implements Jeem parsing, analysis, expansion and execution, including drawing and external library loading through host-provided capabilities. This document describes the current local implementation and the boundaries future changes should preserve. The interpreter remains an independent Rust crate; IDE adapters and cross-interpreter orchestration belong outside this repository.
 
-- Package: `potoo-jeem-interpreter` `0.4.0`
+- Package: `potoo-jeem-interpreter` `0.5.0`
 - License: `GPL-3.0-or-later`
 - Repository: https://github.com/diegopn/potoo-jeem-interpreter
 - Executable target(s):

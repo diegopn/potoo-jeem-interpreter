@@ -171,14 +171,14 @@ impl<H: Host> Interpreter<H> {
                         .entry(actual_name.clone())
                         .or_insert_with(|| Rc::new(RefCell::new(Some(make_array_value(&spec)))))
                         .clone();
-                    let value = cell.borrow().clone();
-                    if !matches!(&value, Some(Value::Array(_))) {
+                    if !matches!(&*cell.borrow(), Some(Value::Array(_))) {
                         return Err(runtime_error(*at, "array storage is invalid"));
                     }
                     if parameter.constant {
-                        let Some(value) = value else {
-                            return Err(runtime_error(*at, "array storage is invalid"));
-                        };
+                        let value = cell
+                            .borrow()
+                            .clone()
+                            .ok_or_else(|| runtime_error(*at, "array storage is invalid"))?;
                         let value = copy_array_value(value, *at)?;
                         bindings.push(Binding::ArrayValue(value, spec));
                     } else {

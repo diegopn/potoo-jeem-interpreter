@@ -151,16 +151,38 @@ impl<H: Host> Interpreter<H> {
         }
         if name == "طول_الكلمة" {
             self.check_runtime_arity(name, arguments, 1, call_span)?;
-            let value = self.eval(
-                &arguments[0],
-                context.declarations,
-                context.variables,
-                context.constants,
-                context.routines,
-                context.executed_steps,
-                context.control,
-            )?;
-            let length = character_array_text(&value, call_span)?.chars().count();
+            let borrowed_length = match &arguments[0] {
+                Expr::Variable(name, _) if self.execution_depth < MAX_EXECUTION_DEPTH => context
+                    .variables
+                    .get(name)
+                    .and_then(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .map(|value| character_array_length(value, call_span))
+                    })
+                    .or_else(|| {
+                        context
+                            .constants
+                            .get(name)
+                            .map(|value| character_array_length(value, call_span))
+                    }),
+                _ => None,
+            };
+            let length = match borrowed_length {
+                Some(length) => length?,
+                None => {
+                    let value = self.eval(
+                        &arguments[0],
+                        context.declarations,
+                        context.variables,
+                        context.constants,
+                        context.routines,
+                        context.executed_steps,
+                        context.control,
+                    )?;
+                    character_array_length(&value, call_span)?
+                }
+            };
             let length =
                 i64::try_from(length).map_err(|_| runtime_error(call_span, "word is too long"))?;
             return Ok(Some(Value::Integer(length)));
@@ -589,12 +611,31 @@ pub(super) fn character_array_text(value: &Value, span: Span) -> Result<String, 
     if let Value::Text(text) = value {
         return Ok(text.clone());
     }
+    let mut text = String::new();
+    visit_character_array(value, span, |character| text.push(character))?;
+    Ok(text)
+}
+
+fn character_array_length(value: &Value, span: Span) -> Result<usize, RuntimeError> {
+    if let Value::Text(text) = value {
+        return Ok(text.chars().count());
+    }
+    let mut length = 0;
+    visit_character_array(value, span, |_| length += 1)?;
+    Ok(length)
+}
+
+fn visit_character_array(
+    value: &Value,
+    span: Span,
+    mut visit: impl FnMut(char),
+) -> Result<(), RuntimeError> {
     let Value::Array(cells) = value else {
         return Err(runtime_error(span, "expected a character array"));
     };
-    let mut text = String::new();
     for cell in cells {
-        let Some(value) = cell.borrow().clone() else {
+        let value = cell.borrow();
+        let Some(value) = value.as_ref() else {
             return Err(runtime_error(
                 span,
                 "character array contains an uninitialized cell",
@@ -603,10 +644,10 @@ pub(super) fn character_array_text(value: &Value, span: Span) -> Result<String, 
         let Value::Character(character) = value else {
             return Err(runtime_error(span, "array is not a character array"));
         };
-        if character == '\0' {
-            return Ok(text);
+        if *character == '\0' {
+            return Ok(());
         }
-        text.push(character);
+        visit(*character);
     }
     Err(runtime_error(
         span,
