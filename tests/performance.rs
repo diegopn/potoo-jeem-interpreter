@@ -137,10 +137,16 @@ fn parsing_and_runtime_avoid_repeated_line_and_loop_allocations() {
         )
     };
     let one = measure(&array_source(1));
+    let one_calls = ALLOCATION_CALLS.load(Ordering::Relaxed);
     let many = measure(&array_source(100));
+    let many_calls = ALLOCATION_CALLS.load(Ordering::Relaxed);
     assert!(
         many.saturating_sub(one) < 30_000,
         "indexed reads copied the array: {one} vs {many}"
+    );
+    assert!(
+        many_calls.saturating_sub(one_calls) < 200,
+        "indexed reads allocated a key for every lookup: {one_calls} vs {many_calls}"
     );
 
     let routine_source = |iterations| {
@@ -155,4 +161,16 @@ fn parsing_and_runtime_avoid_repeated_line_and_loop_allocations() {
         many.saturating_sub(one) < 100_000,
         "calls copied inactive routine bodies: {one} vs {many}"
     );
+
+    let constants = (0..1_000)
+        .map(|index| format!("الثابت قيمة{index} = {index}\n"))
+        .collect::<String>();
+    reset_allocations();
+    let program = parse(&constants).expect("constants should parse");
+    let parse_calls = ALLOCATION_CALLS.load(Ordering::Relaxed);
+    assert!(
+        parse_calls < 20_000,
+        "constant parsing used {parse_calls} allocations"
+    );
+    check(&program).expect("constants should pass checks");
 }

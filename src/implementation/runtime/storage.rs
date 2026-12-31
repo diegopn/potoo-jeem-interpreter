@@ -315,11 +315,13 @@ pub(super) fn array_element_cell(
     let spec = arrays
         .get(name)
         .ok_or_else(|| runtime_error(span, format!("`{name}` is not a declared array")))?;
+    if let Some(root) = variables.get(name) {
+        return array_cell_at(root, spec, indexes, record_types, name, span);
+    }
     let root = variables
         .entry(name.to_owned())
-        .or_insert_with(|| Rc::new(RefCell::new(Some(make_array_value(spec)))))
-        .clone();
-    array_cell_at(&root, spec, indexes, record_types, name, span)
+        .or_insert_with(|| Rc::new(RefCell::new(Some(make_array_value(spec)))));
+    array_cell_at(root, spec, indexes, record_types, name, span)
 }
 
 fn array_cell_at(

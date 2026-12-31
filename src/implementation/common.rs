@@ -40,15 +40,20 @@ pub(super) fn is_jeem_alphabetic_letter(character: char) -> bool {
     matches!(character as u32, 0x0621..=0x063A | 0x0641..=0x064A)
 }
 
-pub(super) fn normalize_digits(source: &str) -> String {
-    source
-        .chars()
-        .map(|character| match character as u32 {
-            0x0660..=0x0669 => char::from(b'0' + (character as u32 - 0x0660) as u8),
-            0x06F0..=0x06F9 => char::from(b'0' + (character as u32 - 0x06F0) as u8),
-            _ => character,
-        })
-        .collect()
+pub(super) fn normalize_digits(source: &str) -> std::borrow::Cow<'_, str> {
+    if source.is_ascii() {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    std::borrow::Cow::Owned(
+        source
+            .chars()
+            .map(|character| match character as u32 {
+                0x0660..=0x0669 => char::from(b'0' + (character as u32 - 0x0660) as u8),
+                0x06F0..=0x06F9 => char::from(b'0' + (character as u32 - 0x06F0) as u8),
+                _ => character,
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn diagnostic(span: Span, message: impl Into<String>) -> Diagnostic {
@@ -286,4 +291,17 @@ pub(super) fn array_spec_for_path<'a>(
         ty = field.ty;
     }
     None
+}
+
+#[cfg(test)]
+mod digit_tests {
+    use super::normalize_digits;
+    use std::borrow::Cow;
+
+    #[test]
+    fn ascii_digits_are_borrowed_and_other_digits_are_normalized() {
+        assert!(matches!(normalize_digits("123.45"), Cow::Borrowed(_)));
+        assert_eq!(normalize_digits("١٢۳.۴٥"), "123.45");
+        assert_eq!(normalize_digits("غير"), "غير");
+    }
 }

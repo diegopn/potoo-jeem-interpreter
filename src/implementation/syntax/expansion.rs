@@ -228,56 +228,55 @@ fn substitute_identifiers<'source>(
         return (Cow::Borrowed(source), None);
     }
 
-    let mut output = String::with_capacity(source.len());
+    let mut output = String::new();
     let mut columns = Vec::new();
     let mut changed = false;
     let mut token_start = None;
     let mut quoted = false;
     let mut column = 1;
-    for (index, character) in source.char_indices() {
-        if !quoted && is_identifier_character(character) {
+    let characters = source
+        .char_indices()
+        .map(|(index, character)| (index, Some(character)))
+        .chain(std::iter::once((source.len(), None)));
+    for (index, character) in characters {
+        if !quoted && character.is_some_and(is_identifier_character) {
             token_start.get_or_insert((index, column));
         } else {
             if let Some((start, start_column)) = token_start.take() {
                 let token = &source[start..index];
-                let replacement = substitutions.get(token).map_or(token, String::as_str);
-                output.push_str(replacement);
-                if substitutions.contains_key(token) {
-                    changed = true;
+                if let Some(replacement) = substitutions.get(token) {
+                    if !changed {
+                        output.reserve(source.len());
+                        output.push_str(&source[..start]);
+                        columns.extend(1..start_column);
+                        changed = true;
+                    }
+                    output.push_str(replacement);
                     columns.extend(std::iter::repeat_n(
                         start_column,
                         replacement.chars().count(),
                     ));
-                } else {
+                } else if changed {
+                    output.push_str(token);
                     columns.extend(start_column..column);
                 }
             }
-            if character == '"' && !is_escaped_quote(source, index) {
-                quoted = !quoted;
+            if let Some(character) = character {
+                if character == '"' && !is_escaped_quote(source, index) {
+                    quoted = !quoted;
+                }
+                if changed {
+                    output.push(character);
+                    columns.push(column);
+                }
             }
-            output.push(character);
-            columns.push(column);
         }
         column += 1;
-    }
-    if let Some((start, start_column)) = token_start {
-        let token = &source[start..];
-        let replacement = substitutions.get(token).map_or(token, String::as_str);
-        output.push_str(replacement);
-        if substitutions.contains_key(token) {
-            changed = true;
-            columns.extend(std::iter::repeat_n(
-                start_column,
-                replacement.chars().count(),
-            ));
-        } else {
-            columns.extend(start_column..column);
-        }
     }
     if !changed {
         return (Cow::Borrowed(source), None);
     }
-    columns.push(column);
+    columns.push(column - 1);
     (Cow::Owned(output), Some(columns))
 }
 
@@ -290,6 +289,17 @@ mod substitution_tests {
         let source = "اطبع \"اطبع\" ١٢";
 
         assert_eq!(substitute_identifiers(source, &HashMap::new()).0, source);
+    }
+
+    #[test]
+    fn unchanged_lines_borrow_and_replacements_keep_original_columns() {
+        let substitutions = HashMap::from([("دع".to_owned(), "أجعل".to_owned())]);
+        let (unchanged, columns) = substitute_identifiers("أكتب س", &substitutions);
+        assert!(matches!(unchanged, Cow::Borrowed(_)));
+        assert!(columns.is_none());
+        let (changed, columns) = substitute_identifiers("دع س دع", &substitutions);
+        assert_eq!(changed, "أجعل س أجعل");
+        assert_eq!(columns.unwrap(), [1, 1, 1, 1, 3, 4, 5, 6, 6, 6, 6, 8]);
     }
 
     #[test]
